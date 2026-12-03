@@ -64,7 +64,10 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
   const skies = new Map([...worlds].filter(([, w]) => w.sky).map(([eid, w]) => [eid, build([w])]));
   const vm = new Gool(nsf, id, goolMap(nsd), [...zones.keys()], startZone(nsd), exeTables ?? computedTrig());
   const spawned = vm.spawnEntities();
-  viewer ??= new Viewer($<HTMLCanvasElement>("view"));
+  if (!viewer) {
+    viewer = new Viewer($<HTMLCanvasElement>("view"));
+    viewer.onPlayChange = showMode;
+  }
   viewer.load({
     id,
     world,
@@ -84,11 +87,12 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
   });
   start = firstZone?.paths.find((p) => p.length)?.[0] ?? null;
   if (start) viewer.moveTo(start);
+  showMode();
 
   const meshes = [world, ...skies.values()];
   const polys = meshes.reduce((n, m) => n + m.data.byteLength, 0) / (3 * STRIDE);
   const problems = meshes.reduce((n, m) => n + m.problems, 0);
-  return `${polys} polygons, ${spawned} objects running their scripts` + (problems ? `, ${problems} with problems` : "") +
+  return `${polys} polygons, ${spawned} objects running their scripts${vm.crash() ? "" : ", no Crash in this level"}` + (problems ? `, ${problems} with problems` : "") +
     (exeTables ? "" : ", no textures (SCUS_949.00 not in the selection)");
 }
 
@@ -199,3 +203,15 @@ $("objects").addEventListener("change", (e) => {
 $("reset").addEventListener("click", () => {
   if (viewer && start) viewer.moveTo(start);
 });
+$("camera").addEventListener("click", () => viewer?.setPlay(!viewer.play));
+
+/** Shows the controls for the current mode on the bar. */
+function showMode(): void {
+  if (!viewer) return;
+  const playing = viewer.playing();
+  $("camera").setAttribute("aria-pressed", String(!viewer.play));
+  $("help").textContent = playing
+    ? "Click the view. Arrows/WASD move, Space/K jump, J/Shift or L spin, drag to turn the camera, wheel to zoom, C free camera. Gamepads work too"
+    : "Click the view, then WASD to fly, Q/E down/up, Shift faster, drag to look, wheel for speed" +
+      (viewer.play ? "" : ", C to follow Crash");
+}

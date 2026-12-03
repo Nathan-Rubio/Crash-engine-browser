@@ -26,6 +26,24 @@ const LISTS = 9; // g_objectLists 0-7, then the free list
 const POOL = 512; // the game has 96 objects, but here every entity of the level is spawned at once
 const MAX_STEPS = 200000;
 
+// Pad bits (PS1 order): held buttons are tested by GOOL opcode 0x1A and drive the player's physics.
+export const PAD = {
+  L2: 0x1, R2: 0x2, L1: 0x4, R1: 0x8, TRIANGLE: 0x10, CIRCLE: 0x20, CROSS: 0x40, SQUARE: 0x80,
+  SELECT: 0x100, START: 0x800, UP: 0x1000, RIGHT: 0x2000, DOWN: 0x4000, LEFT: 0x8000,
+} as const;
+// 0x80052B64: per d-pad combination (held >> 12), [direction 0-7 or 8 = none, angle from the camera, speed scale]
+const DIRECTIONS = [
+  [8, 0, 0x100], [0, 0x800, 0x100], [2, 0x400, 0x100], [1, 0x600, 0x147], [4, 0, 0x100], [8, 0, 0], [3, 0x200, 0x147],
+  [8, 0, 0], [6, 0xc00, 0x100], [7, 0xa00, 0x147], [8, 0, 0], [8, 0, 0], [5, 0xe00, 0x147], [8, 0, 0], [8, 0, 0], [8, 0, 0],
+];
+// 0x80052C24..: the player's [acceleration, top speed, ?, deceleration], picked by state flags (see physics)
+const RUN = {
+  stand: [0, 0x7d000, 0, 0], ground: [0x271000, 0x96000, 0x1e, 0x271000], slide: [0x138800, 0x96000, 0x1e, 0x9c400],
+  special: [0x190000, 0xaae60, 0xf, 0x19000], effect5: [0x271000, 0xc8000, 0x1e, 0x271000],
+  groundSlow: [0x1a0aaa, 0x64000, 0x1e, 0x271000], slideSlow: [0xd0555, 0x64000, 0x1e, 0x9c400],
+};
+const PLAYING = 0x100; // g[17] (g_gameMode) while the player has control
+
 /** Tables from SCUS_949.00 (see exe.ts); the wall tables are computed when missing. */
 export interface Trig {
   sin: Int16Array;
@@ -71,6 +89,14 @@ export class Gool {
   private seed = 0x1234;
   /** Objects stopped for running away (no animation wait within MAX_STEPS instructions) or an unknown opcode. */
   faults = 0;
+  /** True once Crash runs (the level has a start entity); until then a stand-in sits at the camera. */
+  crashAlive = false;
+  // pad_update: held, held last frame, pressed this frame (held and not before), pressed last frame
+  private padHeld = 0;
+  private padPrevHeld = 0;
+  private padPressed = 0;
+  private padPrevPressed = 0;
+  private cameraYaw = 0;
 
   constructor(nsf: Nsf, level: number, goolMap: number[], zoneEids: number[], startZone: number | null, trig: Trig) {
     this.nsf = nsf;
@@ -83,6 +109,10 @@ export class Gool {
     }
     this.globals = ram.alloc(4 * 256);
     ram.w32(this.globals, level << 8); // gool_level_init: g[0] = level ID
+    // game_globals_init + progress_reset: a new game
+    const g = (n: number, v: number) => ram.w32(this.globals + 4 * n, v);
+    g(18, 7); g(19, -1); g(20, 99); g(24, 0x400); g(31, 0x400); g(34, 0xff); g(35, 0xff); g(46, 1); g(47, 1); g(67, 1);
+    g(69, -1); g(113, 1);
     this.imm = ram.alloc(8);
     this.args = ram.alloc(8 * 32);
     this.entityFlags = ram.alloc(4 * 4096);
@@ -124,7 +154,7 @@ export class Gool {
   /** Spawns every object entity of every zone that is not alive or gone (entity_spawn, all zones at once). */
   spawnEntities(): number {
     let spawned = 0;
-    for (const zone of this.zones) {
+    for (const zone of [this.currentZone, ...this.zones.filter((z) => z !== this.currentZone)]) {
       const h = this.ram.r32(zone + ITEM0);
       const count = this.ram.r32(h + 0x20c);
       for (let i = 0; i < count; i++) if (this.entitySpawn(zone, i) < OK) spawned++;
@@ -140,25 +170,31 @@ export class Gool {
     const type = ram.u8at(entity + 0x12);
     const subtype = ram.u8at(entity + 0x13);
     const id = ram.u16(entity + 8);
-    // Crash himself (and the entities standing in for him) are not spawned: there is no player here.
-    if (type === 0 || (id !== 0 && id < 5) || ((type === 0x2c || type === 0x30) && subtype === 0)) return -0xe;
+    // Crash (type 0, IDs 1-4, or the riding types 0x2C/0x30 subtype 0) takes the player object, once
+    const isCrash = type === 0 || (id !== 0 && id < 5) || ((type === 0x2c || type === 0x30) && subtype === 0);
+    if (isCrash && this.crashAlive) return -0xe;
     const flags = this.entityFlags + 4 * (id & 0xfff);
     if (ram.r32(flags) & 3) return -0xe;
-    const obj = this.freeObject(false);
+    const obj = isCrash ? this.player : this.freeObject(false);
     if (!obj) return -0x16;
     ram.w32(entity, zone); // the game keeps the entity's zone in its first word (entity_path_eval reads it)
-    this.link(obj, this.lists[3]);
+    this.link(obj, this.lists[isCrash ? 6 : 3]);
     ram.w32(obj + STATUS, 3);
     const r = this.objectInit(obj, type, subtype, 0, 0);
     if (r > OK) {
-      this.link(obj, this.lists[8]);
-      ram.w32(obj + TAG, 0);
+      if (isCrash) this.unlink(obj);
+      else this.link(obj, this.lists[8]);
+      ram.w32(obj + TAG, isCrash ? 1 : 0);
       return r;
     }
     ram.w32(flags, ram.r32(flags) | 1);
     ram.w32(obj + ENTITY_ID, id << 8);
     ram.w32(obj + ZONE, zone);
-    this.copyLight(obj, zone);
+    this.copyLight(obj, zone, isCrash);
+    if (isCrash) {
+      this.crashAlive = true;
+      ram.w32(this.globals + 4 * 17, PLAYING); // the title screen sets this when a game starts
+    }
     ram.w32(obj + ENTITY, entity);
     ram.w32(obj + PATH_LEN, ram.u16(entity + 10) << 8);
     if (!(ram.u16(entity + 4) & 1)) {
@@ -201,13 +237,68 @@ export class Gool {
     return out;
   }
 
-  /** One 30 Hz game frame: every object runs its scripts and physics (gool_update_all). */
-  tick(camera: number[]): void {
-    for (let a = 0; a < 3; a++) this.ram.w32(this.player + POS + 4 * a, Math.round(camera[a] * 256));
-    this.ram.w32(this.player + FRAME_UPDATED, this.frameCount);
+  /**
+   * One 30 Hz game frame: every object runs its scripts and physics (gool_update_all). `camera` is in world units,
+   * `yaw` in radians (the viewer's), `buttons` the held pad bits (PAD).
+   */
+  tick(camera: number[], yaw = 0, buttons = 0): void {
+    const ram = this.ram;
+    // pad_update: up cancels down, left cancels right; "pressed" leaves out L3/R3 (0x600)
+    let held = buttons;
+    if (held & PAD.UP) held &= ~PAD.DOWN;
+    if (held & PAD.LEFT) held &= ~PAD.RIGHT;
+    this.padPrevHeld = this.padHeld;
+    this.padPrevPressed = this.padPressed;
+    this.padHeld = held;
+    this.padPressed = ~this.padPrevHeld & held & 0xf9ff;
+    this.cameraYaw = Math.round((yaw / Math.PI) * 2048) & 0xfff;
+    ram.w32(this.globals + 4 * 15, this.cameraYaw);
+    for (let a = 0; a < 3; a++) ram.w32(this.globals + 4 * (37 + a), Math.round(camera[a] * 256));
+    if (!this.crashAlive) {
+      for (let a = 0; a < 3; a++) ram.w32(this.player + POS + 4 * a, Math.round(camera[a] * 256));
+      ram.w32(this.player + FRAME_UPDATED, this.frameCount);
+    }
     for (let i = 0; i < 8; i++) this.listForeach(this.lists[i], (o) => this.objectUpdate(o));
+    // the game's current zone is Crash's (zone_update tracks him)
+    if (this.crashAlive && ram.r32(this.player + ZONE)) this.currentZone = ram.r32(this.player + ZONE);
     this.frameCount++;
     this.gameTimer++;
+  }
+
+  /** Crash's position (world units), heading (4096 = a full turn) and state, or null when he is not in the level. */
+  crash(): { position: number[]; heading: number; state: number; grounded: boolean } | null {
+    if (!this.crashAlive) return null;
+    const ram = this.ram;
+    const o = this.player;
+    return {
+      position: [0, 1, 2].map((a) => ram.r32(o + POS + 4 * a) / 256),
+      heading: ram.r32(o + ROT + 4),
+      state: ram.r32(o + STATE),
+      grounded: (ram.r32(o + FLAGS) & 1) !== 0,
+    };
+  }
+
+  /**
+   * gool_test_controller (opcode 0x1A). Bits 0-11 buttons, 12-13 which word (0 none, 1 pressed, 2 held, 3 pressed now
+   * or last frame), 14-15 direction test (1 newly pressed, 2 held, 3 held now or last frame), 16-19 direction (0-7,
+   * 8 none, 9-12 up/right/down/left buttons), bit 20 inverts.
+   */
+  private testController(w: number): number {
+    const dir = (word: number) => DIRECTIONS[(word & 0xf000) >> 12][0];
+    const sel = (w >>> 12) & 3;
+    let r = 1;
+    if (sel === 1) r = this.padPressed & 0xfff & w;
+    else if (sel === 2) r = this.padHeld & 0xfff & w;
+    else if (sel === 3) r = w & 0xfff & (this.padPressed | this.padPrevPressed);
+    if (!r) return (w >>> 20) & 1;
+    const want = (w >>> 16) & 0xf;
+    const mode = (w >>> 14) & 3;
+    const bit = [0x1000, 0x2000, 0x4000, 0x8000][want - 9];
+    if (mode === 1) r = bit ? this.padPressed & bit : Number(want === dir(this.padHeld) && want !== dir(this.padPrevHeld));
+    else if (mode === 2) r = bit ? this.padHeld & bit : Number(want === dir(this.padHeld));
+    else if (mode === 3) r = Number(want === dir(this.padHeld) || want === dir(this.padPrevHeld));
+    if (w & 0x100000) r = Number(!r);
+    return r ? 1 : 0;
   }
 
   // ------------------------------------------------------------------------------------------------- lists
@@ -223,6 +314,15 @@ export class Gool {
   /** Moves obj to the front of parent's children. */
   private link(obj: number, parent: number): void {
     const ram = this.ram;
+    this.unlink(obj);
+    ram.w32(obj + PARENT, parent);
+    ram.w32(obj + SIBLING, this.first(parent));
+    this.setFirst(parent, obj);
+  }
+
+  /** Takes obj out of its parent's children. */
+  private unlink(obj: number): void {
+    const ram = this.ram;
     const old = ram.r32(obj + PARENT);
     if (old) {
       let o = this.first(old);
@@ -232,9 +332,8 @@ export class Gool {
         if (o) ram.w32(o + SIBLING, ram.r32(obj + SIBLING));
       }
     }
-    ram.w32(obj + PARENT, parent);
-    ram.w32(obj + SIBLING, this.first(parent));
-    this.setFirst(parent, obj);
+    ram.w32(obj + PARENT, 0);
+    ram.w32(obj + SIBLING, 0);
   }
 
   /** gool_list_foreach: top-level objects, then their children depth first; a result of -0x19 kills the object. */
@@ -297,9 +396,10 @@ export class Gool {
 
   // -------------------------------------------------------------------------------------- object life cycle
 
-  private copyLight(obj: number, zone: number): void {
+  /** The zone's lighting block for objects (+0x318) or for Crash (+0x348). */
+  private copyLight(obj: number, zone: number, crash = false): void {
     const h = this.ram.r32((zone || this.currentZone) + ITEM0);
-    for (let i = 0; i < 0x30; i += 4) this.ram.w32(obj + LIGHT + i, this.ram.r32(h + 0x318 + i));
+    for (let i = 0; i < 0x30; i += 4) this.ram.w32(obj + LIGHT + i, this.ram.r32(h + (crash ? 0x348 : 0x318) + i));
   }
 
   /** gool_object_spawn: a new object as the first child of `parent`. Returns the object or an error code. */
@@ -317,7 +417,8 @@ export class Gool {
   /** gool_object_init: clears the object, takes position from an object parent, picks the GOOL entry and state. */
   private objectInit(obj: number, type: number, subtype: number, argc: number, argv: number): number {
     const ram = this.ram;
-    for (let o = BOX; o < OBJECT_SIZE; o += 4) if (o < PARENT || o > CHILD) ram.w32(obj + o, 0);
+    const size = obj === this.player ? PLAYER_SIZE : OBJECT_SIZE;
+    for (let o = BOX; o < size; o += 4) if (o < PARENT || o > CHILD) ram.w32(obj + o, 0);
     ram.w32(obj + LIGHT_CODE, 0xffff);
     ram.w32(obj + SOUND, -2);
     ram.w32(obj + TAG, 1);
@@ -795,7 +896,7 @@ export class Gool {
           break;
         }
         case 0x19: store(Math.abs(ram.r32(this.src(obj, A))) | 0); break;
-        case 0x1a: this.push(obj, 0); break; // controller: no buttons held
+        case 0x1a: this.push(obj, this.testController(w & 0x1fffff)); break;
         case 0x1b: { const [a, b] = two(); this.push(obj, (b + this.perFrame(a)) | 0); break; }
         case 0x1c: this.misc(obj, w); break;
         case 0x1d: {
@@ -992,11 +1093,13 @@ export class Gool {
           break;
         }
         case 0x8b: {
-          // entry paging (load / check / unload entries): everything is resident here
+          // entry paging, with every entry resident: 1/6 load (FUN_80015118), 2 unload, 3 "is it loaded?" (1),
+          // 4 free pages, 5 pages the n entries on the stack still need (0). Crash's warp-in waits on 3 and checks 5 <= 4.
           const what = ram.r32(this.ref(obj, A));
           const pb = this.ref(obj, B);
           if (what === 1 || what === 2 || what === 6) ram.w32(obj + RESULT, 0);
-          else if (what === 3 || what === 4) this.push(obj, 0);
+          else if (what === 3) this.push(obj, 1);
+          else if (what === 4) this.push(obj, 8);
           else if (what === 5) {
             const n = ram.r32(pb);
             ram.w32(obj + SP, sp() - 4 * n);
@@ -1291,10 +1394,11 @@ export class Gool {
 
   // ------------------------------------------------------------------------------------------- physics, paths
 
-  /** gool_object_physics, without the player's controller block and touch tests. */
+  /** gool_object_physics, without the touch tests. */
   private physics(obj: number): void {
     const ram = this.ram;
     const mode = ram.r32(obj + MODE);
+    if (mode & 0x80 && ram.r32(this.globals + 4 * 17) === PLAYING) this.controls(obj);
     let flags = ram.r32(obj + FLAGS);
     if (flags & 1 && ram.r32(obj + LAST_EVENT) !== 0x1200) flags &= ~0x2000;
     ram.w32(obj + FLAGS, flags & 0xffcaa07e);
@@ -1335,6 +1439,48 @@ export class Gool {
       const vy = ram.r32(obj + VEL + 4) - Math.min(this.dt, 0x66) * 4000;
       ram.w32(obj + VEL + 4, Math.max(vy, -0x2ee000));
     }
+  }
+
+  /** The player block of gool_object_physics (mode 0x80): the d-pad sets speed and heading, relative to the camera. */
+  private controls(obj: number): void {
+    const ram = this.ram;
+    const stateFlags = ram.r32(obj + STATE_FLAGS);
+    const flags = ram.r32(obj + FLAGS);
+    let t = RUN.stand;
+    if (stateFlags & 4) t = flags & 0x2000 ? RUN.groundSlow : RUN.ground;
+    if (ram.r32(obj + EFFECT) === 5) t = RUN.effect5;
+    if (stateFlags & 8) t = flags & 0x2000 ? RUN.slideSlow : RUN.slide;
+    if (stateFlags & 0x10) t = RUN.special;
+    const [direction, angle, scale] = DIRECTIONS[(this.padHeld & 0xf000) >> 12];
+    const dt = Math.min(this.dt, 0x66);
+    const per = (rate: number) => Math.trunc((dt * rate) / 1024);
+    let speed = ram.r32(obj + SPEED);
+    let heading = ram.r32(obj + HEADING);
+    if (direction === 8) {
+      speed = Math.max(0, speed - per(t[3]));
+    } else {
+      const target = (angle + this.cameraYaw) & 0xfff;
+      let diff = Math.abs(target - heading);
+      if (diff > 0x800) diff = 0x1000 - diff;
+      if (!(stateFlags & 8)) {
+        if (speed < 0x101 || diff < 0x401) {
+          heading = target;
+          speed += per(t[0]);
+        } else speed = 0;
+      } else {
+        // sliding: speed builds up along the old heading and turning is gradual
+        speed += (per(t[0]) * (this.cos(diff) >> 6)) >> 6;
+        if (speed < 0x101) heading = target;
+        else if (diff < 0x7c8) heading = this.turn(heading, target, 0xf00, 0);
+        else speed = Math.max(0, speed - per(t[3]));
+      }
+      if (speed > t[1]) speed = t[1];
+    }
+    ram.w32(obj + SPEED, speed);
+    ram.w32(obj + HEADING, heading);
+    const v = (scale * speed) >> 8;
+    ram.w32(obj + VEL, ((this.sin(heading) >> 4) * v) >> 8);
+    ram.w32(obj + VEL + 8, ((this.cos(heading) >> 4) * v) >> 8);
   }
 
   /**

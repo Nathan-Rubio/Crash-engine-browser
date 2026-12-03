@@ -1,8 +1,8 @@
-// WebGL2 view of a level's world geometry with a free-fly camera.
+// WebGL2 view of a level: Crash with a chase camera (play mode), or a free-fly camera to explore.
 import type { Atmosphere, Light } from "./atmosphere.ts";
 import { STRIDE, type Mesh } from "./mesh.ts";
 import { modelMatrix } from "./objects.ts";
-import type { Gool, ObjectView } from "./vm.ts";
+import { PAD, type Gool, type ObjectView } from "./vm.ts";
 import type { CameraPoint, Zone } from "./zones.ts";
 
 const FRAME = 1 / 30; // the game runs its logic 30 times per second
@@ -10,6 +10,19 @@ const WOBBLE_SIZE = 127;
 const WOBBLE_STEP = 10;
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const RESPAWN_FRAMES = 30; // how often entities whose object died are spawned again
+const CHASE_HEIGHT = 500; // the chase camera looks at this point above Crash's feet (world units)
+
+// Play-mode keys → pad bits (keyboard layout codes, so they sit in the same place on any layout)
+const KEY_PAD: Record<string, number> = {
+  ArrowUp: PAD.UP, KeyW: PAD.UP, ArrowDown: PAD.DOWN, KeyS: PAD.DOWN, ArrowLeft: PAD.LEFT, KeyA: PAD.LEFT,
+  ArrowRight: PAD.RIGHT, KeyD: PAD.RIGHT, Space: PAD.CROSS, KeyK: PAD.CROSS, KeyJ: PAD.SQUARE, ShiftLeft: PAD.SQUARE,
+  KeyL: PAD.CIRCLE, KeyI: PAD.TRIANGLE, Enter: PAD.START, Backspace: PAD.SELECT, KeyQ: PAD.L1, KeyE: PAD.R1,
+};
+// Standard gamepad buttons (Gamepad API "standard" mapping) → pad bits
+const GAMEPAD_PAD = [
+  PAD.CROSS, PAD.CIRCLE, PAD.SQUARE, PAD.TRIANGLE, PAD.L1, PAD.R1, PAD.L2, PAD.R2, PAD.SELECT, PAD.START, 0, 0,
+  PAD.UP, PAD.DOWN, PAD.LEFT, PAD.RIGHT,
+];
 
 const VERTEX = `#version 300 es
 precision highp float;
@@ -148,6 +161,9 @@ export class Viewer {
   yaw = 0;
   pitch = 0;
   speed = 3000; // world units per second
+  /** Play mode: the pad drives Crash and the camera follows him. Off (or no Crash): the free-fly camera. */
+  play = true;
+  distance = 2400; // chase camera distance from Crash (world units)
 
   private readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGL2RenderingContext;
@@ -232,14 +248,15 @@ export class Viewer {
     return texture;
   }
 
-  /** The game's current zone; while flying freely, the one with the nearest camera path point. */
+  /** The zone with the camera path point nearest Crash (play mode) or the free camera. */
   private zone(): Zone | null {
     let best: Zone | null = null;
     let bestDistance = Infinity;
+    const focus = this.focus();
     for (const zone of this.level?.zones ?? []) {
       for (const path of zone.paths) {
         for (const { position } of path) {
-          const distance = Math.hypot(...position.map((v, i) => v - this.position[i]));
+          const distance = Math.hypot(...position.map((v, i) => v - focus[i]));
           if (distance < bestDistance) [best, bestDistance] = [zone, distance];
         }
       }
@@ -247,12 +264,46 @@ export class Viewer {
     return best;
   }
 
+  /** Called when play mode is switched (C key or setPlay). */
+  onPlayChange: (() => void) | null = null;
+
+  setPlay(on: boolean): void {
+    this.play = on;
+    if (on) this.pitch = Math.max(-1.4, Math.min(0.3, this.pitch));
+    this.onPlayChange?.();
+  }
+
+  /** True while Crash is in the level and play mode is on. */
+  playing(): boolean {
+    return this.play && !!this.level?.objects.vm.crash();
+  }
+
+  /** Held pad bits from the keyboard and the first connected gamepad (play mode only: free mode leaves Crash alone). */
+  private buttons(): number {
+    let bits = 0;
+    if (!this.playing()) return 0;
+    for (const code of this.keys) bits |= KEY_PAD[code] ?? 0;
+    for (const pad of navigator.getGamepads?.() ?? []) {
+      if (!pad) continue;
+      pad.buttons.forEach((b, i) => {
+        if (b.pressed) bits |= GAMEPAD_PAD[i] ?? 0;
+      });
+      const [x, y] = pad.axes;
+      if (y < -0.5) bits |= PAD.UP;
+      if (y > 0.5) bits |= PAD.DOWN;
+      if (x < -0.5) bits |= PAD.LEFT;
+      if (x > 0.5) bits |= PAD.RIGHT;
+      break;
+    }
+    return bits;
+  }
+
   private tick(): void {
     this.timer++;
     const objects = this.level?.objects;
     if (objects) {
       if (this.timer % RESPAWN_FRAMES === 0) objects.vm.spawnEntities();
-      objects.vm.tick(this.position);
+      objects.vm.tick(this.position, this.yaw, this.buttons());
     }
     this.level?.atmosphere.tick();
     this.wobble.forEach((v, i) => (this.wobble[i] = v + WOBBLE_STEP > WOBBLE_SIZE ? 1 - WOBBLE_SIZE : v + WOBBLE_STEP));
@@ -290,6 +341,7 @@ export class Viewer {
     c.tabIndex = 0;
     c.addEventListener("keydown", (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.code === "Tab") return;
+      if (e.code === "KeyC" && !e.repeat) this.setPlay(!this.play);
       this.keys.add(e.code);
       e.preventDefault();
     });
@@ -299,10 +351,13 @@ export class Viewer {
     c.addEventListener("pointermove", (e) => {
       if (!c.hasPointerCapture(e.pointerId)) return;
       this.yaw -= e.movementX * 0.004;
-      this.pitch = Math.max(-1.55, Math.min(1.55, this.pitch - e.movementY * 0.004));
+      const [low, high] = this.playing() ? [-1.4, 0.3] : [-1.55, 1.55];
+      this.pitch = Math.max(low, Math.min(high, this.pitch - e.movementY * 0.004));
     });
     c.addEventListener("wheel", (e) => {
-      this.speed = Math.max(200, Math.min(50000, this.speed * (e.deltaY < 0 ? 1.2 : 1 / 1.2)));
+      const step = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+      if (this.playing()) this.distance = Math.max(400, Math.min(6000, this.distance / step));
+      else this.speed = Math.max(200, Math.min(50000, this.speed * step));
       e.preventDefault();
     }, { passive: false });
   }
@@ -312,7 +367,31 @@ export class Viewer {
     return { right: [cy, 0, -sy], up: [sy * sp, cp, cy * sp], forward: [-cp * sy, sp, -cp * cy] };
   }
 
+  /** Where the camera looks from: the free-fly position, or behind and above Crash in play mode. */
+  private follow(seconds: number): void {
+    const crash = this.level?.objects.vm.crash();
+    if (!this.play || !crash) return;
+    // the right stick turns the camera too
+    for (const pad of navigator.getGamepads?.() ?? []) {
+      if (!pad) continue;
+      const [, , x = 0, y = 0] = pad.axes;
+      if (Math.abs(x) > 0.2) this.yaw -= x * 2.5 * seconds;
+      if (Math.abs(y) > 0.2) this.pitch = Math.max(-1.4, Math.min(0.3, this.pitch - y * 1.5 * seconds));
+      break;
+    }
+    this.pitch = Math.max(-1.4, Math.min(0.3, this.pitch));
+    const { forward } = this.axes();
+    for (let i = 0; i < 3; i++) this.position[i] = crash.position[i] + (i === 1 ? CHASE_HEIGHT : 0) - forward[i] * this.distance;
+  }
+
+  /** The point the view is about: Crash in play mode, else the camera. */
+  private focus(): number[] {
+    const crash = this.play ? this.level?.objects.vm.crash() : null;
+    return crash ? crash.position : this.position;
+  }
+
   private move(seconds: number): void {
+    if (this.playing()) return;
     const { right, forward } = this.axes();
     const key = (plus: string, minus: string) => Number(this.keys.has(plus)) - Number(this.keys.has(minus));
     const step = this.speed * seconds * (this.keys.has("ShiftLeft") ? 4 : 1);
@@ -373,6 +452,7 @@ export class Viewer {
     this.lastTime = time;
     this.move(seconds);
     for (this.pending += seconds; this.pending >= FRAME; this.pending -= FRAME) this.tick();
+    this.follow(seconds);
     if (this.canvas.clientWidth && this.canvas.clientHeight) this.render();
   };
 
@@ -409,7 +489,7 @@ export class Viewer {
     gl.uniform4fv(u.uMarked, light(this.level.atmosphere.marked));
     gl.uniform2fv(u.uFog, zone ? [fogStart(zone, this.level.id), 2 ** zone.fogShift / 4096] : [0, 0]);
     gl.uniform3fv(u.uFogColor, (zone?.fogColor ?? [0, 0, 0]).map((c) => c / 255));
-    gl.uniform3fv(u.uLight, this.position); // in the game the light follows Crash or Aku Aku
+    gl.uniform3fv(u.uLight, this.focus()); // in the game the light follows Crash or Aku Aku
     gl.uniform1fv(u.uWobble, this.wobble.map(Math.abs));
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);

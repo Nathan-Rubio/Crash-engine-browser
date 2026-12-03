@@ -22,8 +22,9 @@
           <label><input id="textured" type="checkbox" checked /> Textures</label>
           <label><input id="effects" type="checkbox" checked /> Fog and light</label>
           <label><input id="objects" type="checkbox" checked /> Objects</label>
+          <button id="camera" aria-pressed="false">Free camera</button>
           <button id="reset">Back to start</button>
-          <span>Click the view, then WASD to fly, Q/E down/up, Shift faster, drag to look, wheel for speed</span>
+          <span id="help"></span>
         </div>
         <canvas id="view"></canvas>
         <section id="detail" hidden></section>
