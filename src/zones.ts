@@ -7,6 +7,14 @@ export interface CameraPoint {
   angles: [number, number, number];
 }
 
+export interface Entity {
+  /** World position of its first path point. */
+  position: number[];
+  /** Index into the level's GOOL map, and subtype. */
+  type: number;
+  subtype: number;
+}
+
 export interface Zone {
   worlds: number[];
   paths: CameraPoint[][];
@@ -19,6 +27,7 @@ export interface Zone {
   /** Distance setting in world units, and how quickly the fog thickens (left shift). */
   far: number;
   fogShift: number;
+  entities: Entity[];
 }
 
 export function decodeZone(items: Uint8Array[]): Zone {
@@ -38,6 +47,14 @@ export function decodeZone(items: Uint8Array[]): Zone {
       };
     });
   });
+  const entityCount = h.getUint32(0x20c, true);
+  const entities = items.slice(firstPath + pathCount, firstPath + pathCount + entityCount).flatMap((item): Entity[] => {
+    const e = view(item);
+    if (item.length < 0x1a || item[6] !== 3) return []; // kind 3 = object, the only kind the game spawns
+    // path points are stored at a quarter of the scale, relative to the zone origin (entity_path_eval)
+    const position = [0, 2, 4].map((k, a) => origin[a] + 4 * e.getInt16(0x14 + k, true));
+    return [{ position, type: item[0x12], subtype: item[0x13] }];
+  });
   const worlds = Array.from({ length: h.getUint32(0, true) }, (_, i) => h.getUint32(4 + 0x40 * i, true));
   return {
     worlds,
@@ -47,5 +64,6 @@ export function decodeZone(items: Uint8Array[]): Zone {
     flags: h.getUint32(0x2fc, true),
     far: h.getInt32(0x2e8, true) >> 8,
     fogShift: h.getInt32(0x2ec, true),
+    entities,
   };
 }

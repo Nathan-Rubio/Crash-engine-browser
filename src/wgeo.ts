@@ -23,6 +23,8 @@ export interface WorldPoly {
   material: number;
   /** Index into `texturePages`. */
   page: number;
+  /** UV template corner of each vertex; 0, 1, 2 when absent. */
+  corners?: [number, number, number];
   /** Texture animation: frame = ((timer >> speed) + phase) & frameMask. Mask 0 = not animated. */
   phase: number;
   frameMask: number;

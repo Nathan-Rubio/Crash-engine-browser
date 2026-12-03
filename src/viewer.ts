@@ -120,6 +120,10 @@ export interface Level {
   /** Sky domes by WGEO EID; the current zone says which ones to draw. */
   skies: Map<number, Mesh>;
   zones: Zone[];
+  /** Object models, placed and posed. */
+  objects: Mesh;
+  /** Builds the sprite quads facing the given camera axes. */
+  sprites: (right: number[], up: number[]) => Mesh;
   pages: Uint8Array[];
   uvTemplates: Uint8Array | null;
   atmosphere: Atmosphere;
@@ -128,6 +132,7 @@ export interface Level {
 export class Viewer {
   textured = true;
   effects = true;
+  showObjects = true;
   readonly position = [0, 0, 0];
   yaw = 0;
   pitch = 0;
@@ -142,6 +147,9 @@ export class Viewer {
   private level: Level | null = null;
   private world: GpuMesh | null = null;
   private skies = new Map<number, GpuMesh>();
+  private objects: GpuMesh | null = null;
+  private sprites: GpuMesh | null = null;
+  private spriteView = ""; // camera angles the sprite quads were built for
   private timer = 0;
   private pending = 0; // seconds not yet turned into game frames
   private readonly wobble = Array.from({ length: 16 }, (_, i) => 16 * i - WOBBLE_SIZE);
@@ -176,16 +184,14 @@ export class Viewer {
 
   load(level: Level): void {
     const gl = this.gl;
-    for (const old of [this.world, ...this.skies.values()]) {
-      if (!old) continue;
-      gl.deleteVertexArray(old.vao);
-      gl.deleteBuffer(old.buffer);
-      gl.deleteTexture(old.materials);
-    }
+    for (const old of [this.world, this.objects, this.sprites, ...this.skies.values()]) this.release(old);
+    this.sprites = null;
+    this.spriteView = "";
     gl.deleteTexture(this.pages);
     gl.deleteTexture(this.templates);
     this.level = level;
     this.world = this.upload(level.world);
+    this.objects = this.upload(level.objects);
     this.skies = new Map([...level.skies].map(([eid, mesh]) => [eid, this.upload(mesh)]));
     this.pages = this.texture(gl.TEXTURE_2D_ARRAY);
     gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8UI, 512, 128, Math.max(1, level.pages.length));
@@ -197,6 +203,13 @@ export class Viewer {
     if (level.uvTemplates) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 4, 1024, gl.RG_INTEGER, gl.UNSIGNED_BYTE, level.uvTemplates);
     }
+  }
+
+  private release(mesh: GpuMesh | null): void {
+    if (!mesh) return;
+    this.gl.deleteVertexArray(mesh.vao);
+    this.gl.deleteBuffer(mesh.buffer);
+    this.gl.deleteTexture(mesh.materials);
   }
 
   private texture(target: number): WebGLTexture {
@@ -391,6 +404,17 @@ export class Viewer {
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.uniform1i(u.uEffect, effect);
     this.draw(this.world, this.position);
+    if (!this.showObjects || !this.objects) return;
+    gl.uniform1i(u.uEffect, 0); // objects have their own lighting in the game; not the world renderer's
+    this.draw(this.objects, this.position);
+    const angles = `${this.yaw},${this.pitch}`;
+    if (angles !== this.spriteView) {
+      const { right, up } = this.axes();
+      this.release(this.sprites);
+      this.sprites = this.upload(this.level.sprites(right, up));
+      this.spriteView = angles;
+    }
+    if (this.sprites) this.draw(this.sprites, this.position);
   }
 }
 

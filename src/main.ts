@@ -2,7 +2,8 @@ import { LEVEL_NAMES } from "./levels.ts";
 import { Atmosphere } from "./atmosphere.ts";
 import { readExe, type ExeTables } from "./exe.ts";
 import { buildMesh, STRIDE } from "./mesh.ts";
-import { entryCount, loadingBanner, startZone } from "./nsd.ts";
+import { entryCount, goolMap, loadingBanner, startZone } from "./nsd.ts";
+import { levelObjects, spriteWorlds } from "./objects.ts";
 import { entryName, loadNsf, TYPES, type Nsf } from "./nsf.ts";
 import { pagePreview } from "./texture.ts";
 import { Viewer } from "./viewer.ts";
@@ -60,12 +61,15 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
   const build = (list: World[]) => buildMesh(list, layers, exeTables !== null);
   const world = build([...worlds.values()].filter((w) => !w.sky));
   const skies = new Map([...worlds].filter(([, w]) => w.sky).map(([eid, w]) => [eid, build([w])]));
+  const objects = levelObjects(nsf, [...zones.values()], goolMap(nsd));
   viewer ??= new Viewer($<HTMLCanvasElement>("view"));
   viewer.load({
     id,
     world,
     skies,
     zones: [...zones.values()],
+    objects: build(objects.models),
+    sprites: (right, up) => build(spriteWorlds(objects.sprites, right, up)),
     pages: [...nsf.textures.values()],
     uvTemplates: exeTables?.uvTemplates ?? null,
     atmosphere: new Atmosphere(id, exeTables),
@@ -76,7 +80,7 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
   const meshes = [world, ...skies.values()];
   const polys = meshes.reduce((n, m) => n + m.data.byteLength, 0) / (3 * STRIDE);
   const problems = meshes.reduce((n, m) => n + m.problems, 0);
-  return `${polys} polygons` + (problems ? `, ${problems} with problems` : "") +
+  return `${polys} polygons, ${objects.placed} objects (${objects.missing} without a look)` + (problems ? `, ${problems} with problems` : "") +
     (exeTables ? "" : ", no textures (SCUS_949.00 not in the selection)");
 }
 
@@ -180,6 +184,9 @@ $("textured").addEventListener("change", (e) => {
 });
 $("effects").addEventListener("change", (e) => {
   if (viewer) viewer.effects = (e.target as HTMLInputElement).checked;
+});
+$("objects").addEventListener("change", (e) => {
+  if (viewer) viewer.showObjects = (e.target as HTMLInputElement).checked;
 });
 $("reset").addEventListener("click", () => {
   if (viewer && start) viewer.moveTo(start);

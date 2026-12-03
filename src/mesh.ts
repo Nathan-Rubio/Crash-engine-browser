@@ -60,7 +60,7 @@ export function buildMesh(worlds: World[], layers: Map<number, number>, withText
           (p.phase << 12) | // 12-16
           (p.frameMask << 17) | // 17-21
           (p.speed << 22) | // 22-24
-          (corner << 25) | // 25-26
+          ((p.corners?.[corner] ?? corner) << 25) | // 25-26
           (world.marked[k] << 27) | // 27
           ((((x >> 3) + (y >> 3)) & 15) << 28); // 28-31: wobble table index
         out.setUint32(o + 20, bits >>> 0, true);

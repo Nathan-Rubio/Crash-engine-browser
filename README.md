@@ -19,9 +19,12 @@ Open the address it prints, choose your `extracted` folder and pick a level.
 | `src/nsf.ts` | NSF chunks (with decompression), entries, entry names |
 | `src/nsd.ts` | NSD header: entry count, loading banner |
 | `src/wgeo.ts` | world geometry |
-| `src/zones.ts` | zones: world list, camera paths, sky colour |
+| `src/zones.ts` | zones: world list, camera paths, sky colour, objects |
 | `src/exe.ts` | tables read from SCUS_949.00 (UV templates, light flicker) |
 | `src/atmosphere.ts` | per-level light animation |
+| `src/gool.ts` | GOOL entries: each object's starting animation and its animation records |
+| `src/model.ts` | SVTX/CVTX frame + TGEO model to world-style geometry |
+| `src/objects.ts` | places zone objects (models and camera-facing sprites) in their starting pose |
 | `src/mesh.ts` | world geometry to GPU vertices |
 | `src/viewer.ts` | WebGL2 drawing (palettes, blending, texture animation, fog and light done like the PS1) and the fly camera |
 | `src/texture.ts` | texture pages: raw preview |
@@ -31,4 +34,4 @@ Open the address it prints, choose your `extracted` folder and pick a level.
 
 ## Next
 
-Objects and sprites. Also zone outlines and camera paths.
+Object rotation and animation (needs a GOOL interpreter), the game's model lighting, SLST draw order, zone outlines and camera paths.

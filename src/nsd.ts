@@ -17,6 +17,13 @@ export function startZone(nsd: Uint8Array): number | null {
   return o + 4 <= nsd.length ? view(nsd).getUint32(o, true) : null;
 }
 
+/** The level's GOOL map: object type -> GOOL entry EID (64 slots in the level header). */
+export function goolMap(nsd: Uint8Array): number[] {
+  const o = 0x520 + entryCount(nsd) * 8 + 0x14;
+  if (o + 256 > nsd.length) return [];
+  return Array.from({ length: 64 }, (_, i) => view(nsd).getUint32(o + 4 * i, true));
+}
+
 /** The picture shown while the level loads: 256-colour palette, then 8-bit pixels. Not every level has one. */
 export function loadingBanner(nsd: Uint8Array): Banner | null {
   const dv = view(nsd);
