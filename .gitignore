@@ -1,0 +1,16 @@
+node_modules/
+dist/
+*.log
+.env*
+
+# Game data never goes in this repository
+*.NSF
+*.NSD
+*.nsf
+*.nsd
+*.bin
+*.cue
+*.mcd
+*.WAD
+SCUS_*
+extracted/

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>nsf-engine</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>nsf-engine</h1>
+      <label>Choose your extracted folder <input id="folder" type="file" webkitdirectory multiple /></label>
+      <span id="status">No folder chosen. Files are read locally and never uploaded.</span>
+    </header>
+    <main>
+      <nav id="levels"></nav>
+      <section id="detail"></section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

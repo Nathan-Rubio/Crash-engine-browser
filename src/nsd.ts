@@ -1,0 +1,32 @@
+// NSD reader: the level's index file. Only what the page needs so far.
+import { view } from "./nsf.ts";
+
+export interface Banner {
+  width: number;
+  height: number;
+  rgba: Uint8ClampedArray<ArrayBuffer>;
+}
+
+export function entryCount(nsd: Uint8Array): number {
+  return view(nsd).getUint32(0x404, true);
+}
+
+/** The picture shown while the level loads: 256-colour palette, then 8-bit pixels. Not every level has one. */
+export function loadingBanner(nsd: Uint8Array): Banner | null {
+  const dv = view(nsd);
+  const flag = dv.getUint32(0x40c, true);
+  const width = dv.getUint32(0x410, true);
+  const height = dv.getUint32(0x414, true);
+  const img = 0x730 + entryCount(nsd) * 8;
+  if (!flag || !width || !height || img + 0x200 + width * height > nsd.length) return null;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    const c = dv.getUint16(img + 2 * nsd[img + 0x200 + i], true);
+    for (let k = 0; k < 3; k++) {
+      const v = (c >> (5 * k)) & 31;
+      rgba[4 * i + k] = (v << 3) | (v >> 2);
+    }
+    rgba[4 * i + 3] = 255;
+  }
+  return { width, height, rgba };
+}
