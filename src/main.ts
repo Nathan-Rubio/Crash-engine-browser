@@ -1,6 +1,7 @@
 import { LEVEL_NAMES } from "./levels.ts";
 import { entryCount, loadingBanner } from "./nsd.ts";
 import { entryName, loadNsf, TYPES } from "./nsf.ts";
+import { pagePreview } from "./texture.ts";
 
 interface LevelFiles {
   id: number;
@@ -9,7 +10,6 @@ interface LevelFiles {
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-const folder = $<HTMLInputElement>("folder");
 const status = $("status");
 const levelList = $("levels");
 const detail = $("detail");
@@ -31,6 +31,14 @@ function findLevels(files: Iterable<File>): LevelFiles[] {
   return [...found.values()].filter((l): l is LevelFiles => !!l.nsf && !!l.nsd).sort((a, b) => a.id - b.id);
 }
 
+function drawImage(image: ImageData): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = image.width;
+  canvas.height = image.height;
+  canvas.getContext("2d")!.putImageData(image, 0, 0);
+  return canvas;
+}
+
 async function showLevel(level: LevelFiles): Promise<void> {
   const mine = ++request;
   const title = `${hex(level.id)} ${LEVEL_NAMES[level.id] ?? "(no name)"}`;
@@ -44,13 +52,7 @@ async function showLevel(level: LevelFiles): Promise<void> {
 
     detail.replaceChildren();
     const banner = loadingBanner(nsd);
-    if (banner) {
-      const canvas = document.createElement("canvas");
-      canvas.width = banner.width;
-      canvas.height = banner.height;
-      canvas.getContext("2d")!.putImageData(new ImageData(banner.rgba, banner.width, banner.height), 0, 0);
-      detail.append(canvas);
-    }
+    if (banner) detail.append(drawImage(new ImageData(banner.rgba, banner.width, banner.height)));
 
     const groups = new Map<number, string[]>();
     for (const e of nsf.entries.values()) {
@@ -58,6 +60,7 @@ async function showLevel(level: LevelFiles): Promise<void> {
       names.push(entryName(e.eid));
       groups.set(e.type, names);
     }
+    if (nsf.textures.size) groups.set(5, [...nsf.textures.keys()].map(entryName));
     const table = document.createElement("table");
     const addRow = (tag: "th" | "td", cells: string[]) => {
       const row = table.insertRow();
@@ -73,17 +76,26 @@ async function showLevel(level: LevelFiles): Promise<void> {
     }
     detail.append(table);
 
+    const heading = document.createElement("h2");
+    heading.textContent = "Texture pages (raw 4-bit view, no palette)";
+    detail.append(heading);
+    for (const [eid, page] of nsf.textures) {
+      const name = document.createElement("div");
+      name.textContent = entryName(eid);
+      detail.append(name, drawImage(pagePreview(page)));
+    }
+
     const chunks = [...nsf.chunkTypes.values()].reduce((a, b) => a + b, 0);
     status.textContent =
-      `${title}: ${chunks} chunks, ${nsf.entries.size} entries read, ${entryCount(nsd)} listed in the NSD, ${ms.toFixed(0)} ms`;
+      `${title}: ${chunks} chunks, ${nsf.entries.size + nsf.textures.size} entries read, ${entryCount(nsd)} listed in the NSD, ${ms.toFixed(0)} ms`;
   } catch (err) {
     if (mine === request) status.textContent = `Could not read ${title}: ${err}`;
   }
 }
 
-folder.addEventListener("change", () => {
+function showFiles(files: Iterable<File>): void {
   request++;
-  const levels = findLevels(folder.files ?? []);
+  const levels = findLevels(files);
   detail.replaceChildren();
   levelList.replaceChildren(
     ...levels.map((level) => {
@@ -97,5 +109,12 @@ folder.addEventListener("change", () => {
       return button;
     }),
   );
-  status.textContent = levels.length ? `${levels.length} levels found. Pick one.` : "No NSF/NSD pairs in that folder.";
-});
+  status.textContent = levels.length ? `${levels.length} levels found. Pick one.` : "No levels found: each one needs both its .NSF and .NSD file.";
+}
+
+for (const id of ["folder", "files"]) {
+  const input = $<HTMLInputElement>(id);
+  input.addEventListener("change", () => {
+    if (input.files?.length) showFiles(input.files);
+  });
+}

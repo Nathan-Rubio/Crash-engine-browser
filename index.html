@@ -9,8 +9,9 @@
   <body>
     <header>
       <h1>nsf-engine</h1>
-      <label>Choose your extracted folder <input id="folder" type="file" webkitdirectory multiple /></label>
-      <span id="status">No folder chosen. Files are read locally and never uploaded.</span>
+      <label>Whole folder <input id="folder" type="file" webkitdirectory multiple /></label>
+      <label>Or pick files <input id="files" type="file" accept=".nsf,.nsd" multiple /></label>
+      <span id="status">Whole folder: select "extracted" itself and confirm (the dialog hides files, so it looks empty). Pick files: select the NSF and NSD of each level. Everything is read locally.</span>
     </header>
     <main>
       <nav id="levels"></nav>

@@ -13,12 +13,16 @@ export const TYPES: Record<number, string> = {
 export interface Entry {
   eid: number;
   type: number;
+  /** Type of the chunk it was in: 0 = normal, 3 = sound, 4 = instrument. */
+  chunkType: number;
   items: Uint8Array[];
 }
 
 export interface Nsf {
   entries: Map<number, Entry>;
-  /** Number of chunks of each chunk type (0 = normal, 1 = texture, ...). */
+  /** Texture pages (TPAG): whole 64 KB chunks, by EID. */
+  textures: Map<number, Uint8Array>;
+  /** Number of chunks of each chunk type (0 = normal, 1 = texture, 3 = sound, 4 = instrument). */
   chunkTypes: Map<number, number>;
 }
 
@@ -79,12 +83,18 @@ export function* iterChunks(d: Uint8Array): Generator<Uint8Array> {
 
 export function loadNsf(d: Uint8Array): Nsf {
   const entries = new Map<number, Entry>();
+  const textures = new Map<number, Uint8Array>();
   const chunkTypes = new Map<number, number>();
   for (const c of iterChunks(d)) {
     const dv = view(c);
     const ctype = dv.getUint16(2, true);
     chunkTypes.set(ctype, (chunkTypes.get(ctype) ?? 0) + 1);
-    if (ctype !== 0) continue;
+    if (ctype === 1) {
+      const eid = dv.getUint32(4, true);
+      if (!textures.has(eid)) textures.set(eid, c);
+      continue;
+    }
+    if (ctype !== 0 && ctype !== 3 && ctype !== 4) continue;
     const count = dv.getUint32(8, true);
     for (let n = 0; n < count; n++) {
       const e = c.subarray(dv.getUint32(16 + 4 * n, true), dv.getUint32(20 + 4 * n, true));
@@ -97,8 +107,8 @@ export function loadNsf(d: Uint8Array): Nsf {
       for (let j = 0; j < itemCount; j++) {
         items.push(e.subarray(ev.getUint32(16 + 4 * j, true), ev.getUint32(20 + 4 * j, true)));
       }
-      entries.set(eid, { eid, type: ev.getUint32(8, true), items });
+      entries.set(eid, { eid, type: ev.getUint32(8, true), chunkType: ctype, items });
     }
   }
-  return { entries, chunkTypes };
+  return { entries, textures, chunkTypes };
 }

@@ -11,3 +11,4 @@ nav button[aria-current="true"] { background: #34507a; }
 section { flex: 1; overflow-y: auto; padding: 16px; }
 canvas { display: block; max-width: 100%; margin-bottom: 16px; image-rendering: pixelated; }
 td, th { padding: 3px 18px 3px 0; text-align: left; vertical-align: top; }
+h2 { font-size: 15px; margin: 20px 0 10px; }
