@@ -15,7 +15,17 @@
     </header>
     <main>
       <nav id="levels"></nav>
-      <section id="detail"></section>
+      <div id="level">
+        <div id="bar">
+          <button id="tab3d" aria-pressed="true">3D view</button>
+          <button id="tabEntries" aria-pressed="false">Entries</button>
+          <label><input id="textured" type="checkbox" checked /> Textures</label>
+          <button id="reset">Back to start</button>
+          <span>Click the view, then WASD to fly, Q/E down/up, Shift faster, drag to look, wheel for speed</span>
+        </div>
+        <canvas id="view"></canvas>
+        <section id="detail" hidden></section>
+      </div>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

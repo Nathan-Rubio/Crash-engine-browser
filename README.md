@@ -18,6 +18,10 @@ Open the address it prints, choose your `extracted` folder and pick a level.
 |---|---|
 | `src/nsf.ts` | NSF chunks (with decompression), entries, entry names |
 | `src/nsd.ts` | NSD header: entry count, loading banner |
+| `src/wgeo.ts` | world geometry |
+| `src/zones.ts` | zones: world list, camera paths, sky colour |
+| `src/mesh.ts` | world geometry to GPU vertices, texture lookups resolved per polygon |
+| `src/viewer.ts` | WebGL2 drawing (palettes and blending done like the PS1) and the fly camera |
 | `src/texture.ts` | texture pages: raw preview |
 | `src/levels.ts` | level ID to name table |
 | `src/main.ts` | the page: folder picker, level list, level summary |
@@ -25,4 +29,4 @@ Open the address it prints, choose your `extracted` folder and pick a level.
 
 ## Next
 
-Level viewer: textures in a virtual VRAM, world geometry, free-fly camera.
+Animated textures, fog and other world effects, zone outlines and camera paths, then objects and sprites.

@@ -11,6 +11,12 @@ export function entryCount(nsd: Uint8Array): number {
   return view(nsd).getUint32(0x404, true);
 }
 
+/** EID of the zone the level starts in (word 2 of the level header after the entry table), or null if cut short. */
+export function startZone(nsd: Uint8Array): number | null {
+  const o = 0x520 + entryCount(nsd) * 8 + 8;
+  return o + 4 <= nsd.length ? view(nsd).getUint32(o, true) : null;
+}
+
 /** The picture shown while the level loads: 256-colour palette, then 8-bit pixels. Not every level has one. */
 export function loadingBanner(nsd: Uint8Array): Banner | null {
   const dv = view(nsd);

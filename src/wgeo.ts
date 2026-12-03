@@ -1,0 +1,60 @@
+// World geometry (WGEO, entry type 3). Port of tools/wgeo.py.
+import { view } from "./nsf.ts";
+
+export interface World {
+  origin: [number, number, number];
+  /** Sky domes are drawn around the camera instead of at their origin. */
+  sky: boolean;
+  /** x, y, z per vertex, relative to the origin. */
+  positions: Int16Array;
+  /** r, g, b per vertex. */
+  colors: Uint8Array;
+  polys: WorldPoly[];
+  texturePages: number[];
+  /** Pairs: [RGB + flags, texture info]. */
+  materials: Uint32Array;
+}
+
+export interface WorldPoly {
+  verts: [number, number, number];
+  /** Word index into `materials`. */
+  material: number;
+  /** Index into `texturePages`. */
+  page: number;
+}
+
+export function decodeWgeo(items: Uint8Array[]): World {
+  const h = view(items[0]);
+  const u32 = (o: number) => h.getUint32(o, true);
+  const [polyCount, vertCount, matCount, pageCount, flags] = [u32(0x0c), u32(0x10), u32(0x14), u32(0x18), u32(0x1c)];
+
+  const positions = new Int16Array(vertCount * 3); // storing into Int16Array also sign-extends
+  const colors = new Uint8Array(vertCount * 3);
+  const vv = view(items[2]);
+  for (let i = 0; i < vertCount; i++) {
+    const w0 = vv.getUint32(i * 8, true);
+    const w1 = vv.getUint32(i * 8 + 4, true);
+    colors.set([w0 & 0xff, (w0 >>> 8) & 0xff, (w0 >>> 16) & 0xff], i * 3);
+    positions[i * 3] = w1 & 0xfff8;
+    positions[i * 3 + 1] = (w1 >>> 16) & 0xfff8;
+    positions[i * 3 + 2] = ((w0 >>> 24) << 3) | (((w1 >>> 1) & 3) << 11) | (((w1 >>> 16) & 7) << 13);
+  }
+
+  const polys: WorldPoly[] = [];
+  const pv = view(items[1]);
+  for (let i = 0; i < polyCount; i++) {
+    const w0 = pv.getUint32(i * 8, true);
+    const w1 = pv.getUint32(i * 8 + 4, true);
+    polys.push({ verts: [w1 >>> 20, (w1 >>> 8) & 0xfff, w0 >>> 20], material: (w0 >>> 8) & 0xfff, page: (w0 >>> 5) & 7 });
+  }
+
+  return {
+    origin: [h.getInt32(0, true), h.getInt32(4, true), h.getInt32(8, true)],
+    sky: flags === 1,
+    positions,
+    colors,
+    polys,
+    texturePages: Array.from({ length: pageCount }, (_, i) => u32(0x20 + 4 * i)),
+    materials: Uint32Array.from({ length: matCount }, (_, i) => u32(0x40 + 4 * i)),
+  };
+}

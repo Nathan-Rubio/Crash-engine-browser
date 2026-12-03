@@ -1,7 +1,11 @@
 import { LEVEL_NAMES } from "./levels.ts";
-import { entryCount, loadingBanner } from "./nsd.ts";
-import { entryName, loadNsf, TYPES } from "./nsf.ts";
+import { buildMesh, uvTemplates } from "./mesh.ts";
+import { entryCount, loadingBanner, startZone } from "./nsd.ts";
+import { entryName, loadNsf, TYPES, type Nsf } from "./nsf.ts";
 import { pagePreview } from "./texture.ts";
+import { Viewer } from "./viewer.ts";
+import { decodeWgeo } from "./wgeo.ts";
+import { decodeZone, type CameraPoint } from "./zones.ts";
 
 interface LevelFiles {
   id: number;
@@ -14,6 +18,10 @@ const status = $("status");
 const levelList = $("levels");
 const detail = $("detail");
 let request = 0;
+let viewer: Viewer | null = null;
+let start: CameraPoint | null = null;
+/** UV templates from SCUS_949.00. Without them the world is drawn with vertex colours only. */
+let templates: Uint8Array | null = null;
 
 const hex = (n: number) => n.toString(16).toUpperCase().padStart(2, "0");
 const bytes = async (f: File) => new Uint8Array(await f.arrayBuffer());
@@ -39,6 +47,29 @@ function drawImage(image: ImageData): HTMLCanvasElement {
   return canvas;
 }
 
+/** Builds the 3D view of a level and returns a line about it for the status bar. */
+function showWorld(nsf: Nsf, nsd: Uint8Array): string {
+  const all = [...nsf.entries.values()];
+  const worlds = new Map(all.filter((e) => e.type === 3).map((e) => [e.eid, decodeWgeo(e.items)]));
+  const zones = new Map(all.filter((e) => e.type === 7).map((e) => [e.eid, decodeZone(e.items)]));
+  const firstZone = zones.get(startZone(nsd) ?? -1) ?? zones.values().next().value;
+  const skyList = firstZone?.worlds.flatMap((eid) => worlds.get(eid) ?? []).filter((w) => w.sky) ?? [];
+
+  const layers = new Map([...nsf.textures.keys()].map((eid, i) => [eid, i]));
+  const solid = buildMesh([...worlds.values()].filter((w) => !w.sky), layers, templates);
+  const sky = buildMesh(skyList, layers, templates);
+  viewer ??= new Viewer($<HTMLCanvasElement>("view"));
+  viewer.load(solid, sky, [...nsf.textures.values()]);
+  viewer.background = firstZone?.skyColor ?? [0, 0, 0];
+  start = firstZone?.paths.find((p) => p.length)?.[0] ?? null;
+  if (start) viewer.moveTo(start);
+
+  const polys = (solid.data.byteLength + sky.data.byteLength) / 84;
+  const problems = solid.problems + sky.problems;
+  return `${polys} polygons` + (problems ? `, ${problems} with problems` : "") +
+    (templates ? "" : ", no textures (SCUS_949.00 not in the selection)");
+}
+
 async function showLevel(level: LevelFiles): Promise<void> {
   const mine = ++request;
   const title = `${hex(level.id)} ${LEVEL_NAMES[level.id] ?? "(no name)"}`;
@@ -46,9 +77,9 @@ async function showLevel(level: LevelFiles): Promise<void> {
   try {
     const [nsfData, nsd] = await Promise.all([bytes(level.nsf), bytes(level.nsd)]);
     if (mine !== request) return; // another level was picked meanwhile
-    const start = performance.now();
+    const began = performance.now();
     const nsf = loadNsf(nsfData);
-    const ms = performance.now() - start;
+    const ms = performance.now() - began;
 
     detail.replaceChildren();
     const banner = loadingBanner(nsd);
@@ -85,16 +116,21 @@ async function showLevel(level: LevelFiles): Promise<void> {
       detail.append(name, drawImage(pagePreview(page)));
     }
 
+    const world = showWorld(nsf, nsd);
     const chunks = [...nsf.chunkTypes.values()].reduce((a, b) => a + b, 0);
     status.textContent =
-      `${title}: ${chunks} chunks, ${nsf.entries.size + nsf.textures.size} entries read, ${entryCount(nsd)} listed in the NSD, ${ms.toFixed(0)} ms`;
+      `${title}: ${chunks} chunks, ${nsf.entries.size + nsf.textures.size} entries read, ${entryCount(nsd)} listed in the NSD, ${ms.toFixed(0)} ms; ${world}`;
   } catch (err) {
     if (mine === request) status.textContent = `Could not read ${title}: ${err}`;
   }
 }
 
-function showFiles(files: Iterable<File>): void {
-  request++;
+async function showFiles(files: File[]): Promise<void> {
+  const mine = ++request;
+  const exe = files.find((f) => f.name.toUpperCase() === "SCUS_949.00");
+  const table = exe ? uvTemplates(await bytes(exe)) : null;
+  if (mine !== request) return;
+  templates = table;
   const levels = findLevels(files);
   detail.replaceChildren();
   levelList.replaceChildren(
@@ -115,6 +151,23 @@ function showFiles(files: Iterable<File>): void {
 for (const id of ["folder", "files"]) {
   const input = $<HTMLInputElement>(id);
   input.addEventListener("change", () => {
-    if (input.files?.length) showFiles(input.files);
+    if (!input.files?.length) return;
+    showFiles([...input.files]).catch((err) => (status.textContent = `Could not read the files: ${err}`));
   });
 }
+
+function showTab(id: "tab3d" | "tabEntries"): void {
+  $("tab3d").setAttribute("aria-pressed", String(id === "tab3d"));
+  $("tabEntries").setAttribute("aria-pressed", String(id === "tabEntries"));
+  $("view").hidden = id !== "tab3d";
+  detail.hidden = id !== "tabEntries";
+}
+
+$("tab3d").addEventListener("click", () => showTab("tab3d"));
+$("tabEntries").addEventListener("click", () => showTab("tabEntries"));
+$("textured").addEventListener("change", (e) => {
+  if (viewer) viewer.textured = (e.target as HTMLInputElement).checked;
+});
+$("reset").addEventListener("click", () => {
+  if (viewer && start) viewer.moveTo(start);
+});

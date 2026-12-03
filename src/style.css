@@ -9,6 +9,12 @@ nav button { display: block; width: 100%; padding: 6px 8px; border: 0; border-ra
 nav button:hover { background: #262a33; }
 nav button[aria-current="true"] { background: #34507a; }
 section { flex: 1; overflow-y: auto; padding: 16px; }
-canvas { display: block; max-width: 100%; margin-bottom: 16px; image-rendering: pixelated; }
+#detail canvas { display: block; max-width: 100%; margin-bottom: 16px; image-rendering: pixelated; }
 td, th { padding: 3px 18px 3px 0; text-align: left; vertical-align: top; }
 h2 { font-size: 15px; margin: 20px 0 10px; }
+[hidden] { display: none !important; }
+#level { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 8px 16px; border-bottom: 1px solid #30343d; color: #a0a6b3; }
+#bar button { padding: 4px 10px; border: 1px solid #30343d; border-radius: 4px; background: none; color: #e4e6eb; font: inherit; cursor: pointer; }
+#bar button[aria-pressed="true"] { background: #34507a; }
+#view { display: block; flex: 1; min-height: 0; width: 100%; outline: none; cursor: grab; touch-action: none; }
