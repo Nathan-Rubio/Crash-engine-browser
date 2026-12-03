@@ -1,11 +1,15 @@
 // WebGL2 view of a level's world geometry with a free-fly camera.
 import type { Atmosphere, Light } from "./atmosphere.ts";
 import { STRIDE, type Mesh } from "./mesh.ts";
+import { modelMatrix } from "./objects.ts";
+import type { Gool, ObjectView } from "./vm.ts";
 import type { CameraPoint, Zone } from "./zones.ts";
 
 const FRAME = 1 / 30; // the game runs its logic 30 times per second
 const WOBBLE_SIZE = 127;
 const WOBBLE_STEP = 10;
+const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+const RESPAWN_FRAMES = 30; // how often entities whose object died are spawned again
 
 const VERTEX = `#version 300 es
 precision highp float;
@@ -16,6 +20,7 @@ layout(location = 1) in vec3 aColor;
 layout(location = 2) in uint aMaterial;
 layout(location = 3) in uint aBits; // packed in mesh.ts
 uniform mat4 uMatrix;
+uniform mat4 uModel;           // object placement; identity for the world
 uniform usampler2D uMaterials; // material words, 1024 per row
 uniform usampler2D uTemplates; // UV templates: x = corner, y = template
 uniform int uTimer;            // game frames (30 per second)
@@ -34,7 +39,7 @@ uint bits(int from, int count) { return (aBits >> from) & ((1u << count) - 1u); 
 
 void main() {
   bool marked = bits(27, 1) != 0u;
-  vec3 position = aPosition;
+  vec3 position = (uModel * vec4(aPosition, 1.0)).xyz;
   if (uEffect == 0x100 && marked) position.y += uWobble[bits(28, 4)];
   gl_Position = uMatrix * vec4(position, 1.0);
 
@@ -120,13 +125,19 @@ export interface Level {
   /** Sky domes by WGEO EID; the current zone says which ones to draw. */
   skies: Map<number, Mesh>;
   zones: Zone[];
-  /** Object models, placed and posed. */
-  objects: Mesh;
-  /** Builds the sprite quads facing the given camera axes. */
-  sprites: (right: number[], up: number[]) => Mesh;
+  /** The level's objects, run by the GOOL interpreter. */
+  objects: LevelObjects;
   pages: Uint8Array[];
   uvTemplates: Uint8Array | null;
   atmosphere: Atmosphere;
+}
+
+export interface LevelObjects {
+  vm: Gool;
+  /** Mesh of one model animation frame in model coordinates, or null if it cannot be built. */
+  model: (eid: number, frame: number) => Mesh | null;
+  /** Sprite quads of the sprite objects, facing the given camera axes. */
+  sprites: (views: ObjectView[], right: number[], up: number[]) => Mesh;
 }
 
 export class Viewer {
@@ -147,9 +158,9 @@ export class Viewer {
   private level: Level | null = null;
   private world: GpuMesh | null = null;
   private skies = new Map<number, GpuMesh>();
-  private objects: GpuMesh | null = null;
+  private models = new Map<string, GpuMesh | null>(); // by "eid:frame"
   private sprites: GpuMesh | null = null;
-  private spriteView = ""; // camera angles the sprite quads were built for
+  private spriteView = ""; // game frame and camera angles the sprite quads were built for
   private timer = 0;
   private pending = 0; // seconds not yet turned into game frames
   private readonly wobble = Array.from({ length: 16 }, (_, i) => 16 * i - WOBBLE_SIZE);
@@ -173,7 +184,7 @@ export class Viewer {
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? "link");
     this.program = program;
     for (const name of [
-      "uMatrix", "uTextured", "uGroup", "uBlended", "uPages", "uMaterials", "uTemplates", "uTimer", "uEffect", "uPlain",
+      "uMatrix", "uModel", "uTextured", "uGroup", "uBlended", "uPages", "uMaterials", "uTemplates", "uTimer", "uEffect", "uPlain",
       "uMarked", "uFog", "uFogColor", "uLight", "uWobble",
     ]) {
       this.uniforms[name] = gl.getUniformLocation(program, name);
@@ -184,14 +195,14 @@ export class Viewer {
 
   load(level: Level): void {
     const gl = this.gl;
-    for (const old of [this.world, this.objects, this.sprites, ...this.skies.values()]) this.release(old);
+    for (const old of [this.world, this.sprites, ...this.skies.values(), ...this.models.values()]) this.release(old);
+    this.models.clear();
     this.sprites = null;
     this.spriteView = "";
     gl.deleteTexture(this.pages);
     gl.deleteTexture(this.templates);
     this.level = level;
     this.world = this.upload(level.world);
-    this.objects = this.upload(level.objects);
     this.skies = new Map([...level.skies].map(([eid, mesh]) => [eid, this.upload(mesh)]));
     this.pages = this.texture(gl.TEXTURE_2D_ARRAY);
     gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8UI, 512, 128, Math.max(1, level.pages.length));
@@ -238,6 +249,11 @@ export class Viewer {
 
   private tick(): void {
     this.timer++;
+    const objects = this.level?.objects;
+    if (objects) {
+      if (this.timer % RESPAWN_FRAMES === 0) objects.vm.spawnEntities();
+      objects.vm.tick(this.position);
+    }
     this.level?.atmosphere.tick();
     this.wobble.forEach((v, i) => (this.wobble[i] = v + WOBBLE_STEP > WOBBLE_SIZE ? 1 - WOBBLE_SIZE : v + WOBBLE_STEP));
   }
@@ -321,12 +337,13 @@ export class Viewer {
     return m;
   }
 
-  private draw(mesh: GpuMesh, eye: number[]): void {
+  private draw(mesh: GpuMesh, eye: number[], model: Float32Array<ArrayBuffer> = IDENTITY): void {
     const gl = this.gl;
     gl.bindVertexArray(mesh.vao);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, mesh.materials);
     gl.uniformMatrix4fv(this.uniforms.uMatrix, false, this.matrix(eye));
+    gl.uniformMatrix4fv(this.uniforms.uModel, false, model);
     const group = (g: number, blended: boolean) => {
       const [first, count] = mesh.groups[g];
       if (!count) return;
@@ -404,17 +421,34 @@ export class Viewer {
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.uniform1i(u.uEffect, effect);
     this.draw(this.world, this.position);
-    if (!this.showObjects || !this.objects) return;
+    if (!this.showObjects) return;
     gl.uniform1i(u.uEffect, 0); // objects have their own lighting in the game; not the world renderer's
-    this.draw(this.objects, this.position);
-    const angles = `${this.yaw},${this.pitch}`;
-    if (angles !== this.spriteView) {
+    const objects = this.level.objects;
+    const views = objects.vm.views();
+    for (const view of views) {
+      if (view.kind !== 1) continue;
+      const key = `${view.eid}:${view.frame}`;
+      let mesh = this.models.get(key);
+      if (mesh === undefined) {
+        const built = objects.model(view.eid, view.frame);
+        mesh = built ? this.upload(built) : null;
+        this.models.set(key, mesh);
+      }
+      if (mesh) this.draw(mesh, this.position, modelMatrix(view));
+    }
+    const key = `${this.timer},${this.yaw},${this.pitch}`;
+    if (key !== this.spriteView) {
       const { right, up } = this.axes();
       this.release(this.sprites);
-      this.sprites = this.upload(this.level.sprites(right, up));
-      this.spriteView = angles;
+      this.sprites = this.upload(objects.sprites(views.filter((v) => v.kind !== 1), right, up));
+      this.spriteView = key;
     }
     if (this.sprites) this.draw(this.sprites, this.position);
+  }
+
+  /** Number of objects the interpreter has alive and drawable. */
+  objectCount(): number {
+    return this.level?.objects.vm.views().length ?? 0;
   }
 }
 

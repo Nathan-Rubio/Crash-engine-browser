@@ -1,0 +1,1402 @@
+// GOOL: the game's object scripts. A port of gool_interpret (800201DC) and the object routines around it
+// (spawn, state changes, events, per-frame update, physics, entity paths). Function names are the Ghidra names.
+// Left out for now: the player, world collision, sound, the HUD and anything drawn in screen space.
+import { NULL_EID, type Nsf } from "./nsf.ts";
+import { BASE, Ram } from "./ram.ts";
+
+// Object fields (byte offsets). Variables start at +0x60: var i = +0x60 + 4i.
+const TAG = 0x00, STATUS = 0x04, BOX = 0x08, ENTRY = 0x20, CODE = 0x24, ZONE = 0x28, STATE = 0x2c, LIGHT = 0x30;
+const VARS = 0x60, PARENT = 0x64, SIBLING = 0x68, CHILD = 0x6c, CREATOR = 0x70, PLAYER = 0x74, COLLIDER = 0x78;
+const SENDER = 0x7c, POS = 0x80, ROT = 0x8c, SCALE = 0x98, VEL = 0xa4, TURN = 0xb0, HEADING = 0xb4, ROTX_TARGET = 0xb8;
+const VEC5 = 0xbc, FLAGS = 0xc8, MODE = 0xcc, STATE_MASK = 0xd0, SUBTYPE = 0xd4, ENTITY_ID = 0xd8;
+const SP = 0xdc, PC = 0xe0, FP = 0xe4, TRANS = 0xe8, EVENT = 0xec, PENDING = 0xf0, RESULT = 0xf4;
+const FRAME_UPDATED = 0xfc, FRAME_ENTERED = 0x100, LOCK = 0x104, ANIM = 0x108, ANIM_FRAME = 0x10c, ENTITY = 0x110;
+const PATH_POS = 0x114, PATH_LEN = 0x118, FLOOR_Y = 0x11c, STATE_FLAGS = 0x120, SPEED = 0x124, EFFECT = 0x128;
+const FRAME_LANDED = 0x130, LANDING_VEL = 0x134, LAST_EVENT = 0x13c, TURN_X = 0x144, SOUND = 0x14c, PATH_MAX = 0x154;
+const LIGHT_CODE = 0x158;
+const OBJECT_SIZE = 0x25c, PLAYER_SIZE = 0x35c;
+// Entry: pointer to item n at +0x10 + 4n. GOOL items: 0 header, 1 code, 2 constants, 3 state map, 4 states, 5 animations.
+const ITEM0 = 0x10, ITEM1 = 0x14, ITEM2 = 0x18, ITEM3 = 0x1c, ITEM4 = 0x20, ITEM5 = 0x24;
+
+const OK = -0xff; // "carry on"; other negative results are errors or "done" (-0x19)
+const DONE = -0x19;
+const LISTS = 9; // g_objectLists 0-7, then the free list
+const POOL = 512; // the game has 96 objects, but here every entity of the level is spawned at once
+const MAX_STEPS = 200000;
+
+export interface Trig {
+  sin: Int16Array;
+  atan: Int16Array;
+}
+
+/** What the renderer needs from one live object. */
+export interface ObjectView {
+  id: number; // the object's RAM address (stable while it lives)
+  kind: number; // animation record kind: 1 model, 2 sprite, 5 multi-sprite
+  record: number; // RAM address of the animation record
+  eid: number; // SVTX/CVTX (kind 1) or TPAG
+  frame: number;
+  position: number[]; // world units
+  rotation: number[]; // 4096 = a full turn
+  scale: number[]; // 1 = normal; negative x = mirrored
+}
+
+export class Gool {
+  readonly ram: Ram;
+  private readonly trig: Trig;
+  private readonly nsf: Nsf;
+  private readonly lists: number[] = [];
+  private readonly globals: number;
+  private readonly imm: number;
+  private immSlot = 0;
+  private readonly args: number;
+  private argsSlot = 0;
+  private readonly entityFlags: number;
+  private readonly header: number;
+  private readonly player: number;
+  private readonly zones: number[] = [];
+  private currentZone = 0;
+  private current = 0;
+  private frameCount = 1;
+  private gameTimer = 0;
+  private readonly dt = 34; // milliseconds per 30 Hz frame, as the game measures it
+  private seed = 0x1234;
+  /** Objects stopped for running away (no animation wait within MAX_STEPS instructions) or an unknown opcode. */
+  faults = 0;
+
+  constructor(nsf: Nsf, level: number, goolMap: number[], zoneEids: number[], startZone: number | null, trig: Trig) {
+    this.nsf = nsf;
+    this.trig = trig;
+    const ram = (this.ram = new Ram(nsf));
+    for (let i = 0; i < LISTS; i++) {
+      const h = ram.alloc(8);
+      ram.w32(h, 2); // list header: tag 2, then the first object
+      this.lists.push(h);
+    }
+    this.globals = ram.alloc(4 * 256);
+    ram.w32(this.globals, level << 8); // gool_level_init: g[0] = level ID
+    this.imm = ram.alloc(8);
+    this.args = ram.alloc(8 * 32);
+    this.entityFlags = ram.alloc(4 * 4096);
+    this.header = ram.alloc(0x14 + 4 * 64);
+    ram.w32(this.header, 1);
+    ram.w32(this.header + 4, level);
+    for (let t = 0; t < 64; t++) ram.w32(this.header + 0x14 + 4 * t, goolMap[t] ?? NULL_EID);
+    for (let i = 0; i < POOL; i++) {
+      const o = ram.alloc(OBJECT_SIZE);
+      this.link(o, this.lists[8]);
+    }
+    // Stand-in for Crash: never updated, kept at the camera so that scripts measuring the distance to the player wake up
+    // when the camera comes near.
+    this.player = ram.alloc(PLAYER_SIZE);
+    ram.w32(this.player, 1);
+    for (const eid of zoneEids) {
+      const zone = ram.entry(eid);
+      if (zone) this.zones.push(zone);
+      if (eid === startZone) this.currentZone = zone;
+    }
+    this.currentZone ||= this.zones[0] ?? 0;
+  }
+
+  // ---------------------------------------------------------------------------------------------- level objects
+
+  /** Spawns every object entity of every zone that is not alive or gone (entity_spawn, all zones at once). */
+  spawnEntities(): number {
+    let spawned = 0;
+    for (const zone of this.zones) {
+      const h = this.ram.r32(zone + ITEM0);
+      const count = this.ram.r32(h + 0x20c);
+      for (let i = 0; i < count; i++) if (this.entitySpawn(zone, i) < OK) spawned++;
+    }
+    return spawned;
+  }
+
+  private entitySpawn(zone: number, index: number): number {
+    const ram = this.ram;
+    const h = ram.r32(zone + ITEM0);
+    const entity = ram.r32(zone + ITEM0 + 4 * (index + ram.r32(h + 0x204) + ram.r32(h + 0x208)));
+    if (!entity || ram.u8at(entity + 6) !== 3) return -0xe;
+    const type = ram.u8at(entity + 0x12);
+    const subtype = ram.u8at(entity + 0x13);
+    const id = ram.u16(entity + 8);
+    // Crash himself (and the entities standing in for him) are not spawned: there is no player here.
+    if (type === 0 || (id !== 0 && id < 5) || ((type === 0x2c || type === 0x30) && subtype === 0)) return -0xe;
+    const flags = this.entityFlags + 4 * (id & 0xfff);
+    if (ram.r32(flags) & 3) return -0xe;
+    const obj = this.freeObject(false);
+    if (!obj) return -0x16;
+    ram.w32(entity, zone); // the game keeps the entity's zone in its first word (entity_path_eval reads it)
+    this.link(obj, this.lists[3]);
+    ram.w32(obj + STATUS, 3);
+    const r = this.objectInit(obj, type, subtype, 0, 0);
+    if (r > OK) {
+      this.link(obj, this.lists[8]);
+      ram.w32(obj + TAG, 0);
+      return r;
+    }
+    ram.w32(flags, ram.r32(flags) | 1);
+    ram.w32(obj + ENTITY_ID, id << 8);
+    ram.w32(obj + ZONE, zone);
+    this.copyLight(obj, zone);
+    ram.w32(obj + ENTITY, entity);
+    ram.w32(obj + PATH_LEN, ram.u16(entity + 10) << 8);
+    if (!(ram.u16(entity + 4) & 1)) {
+      for (let a = 0; a < 3; a++) ram.w32(obj + ROT + 4 * a, ram.s16(entity + 0xc + 2 * a));
+    }
+    for (let a = 0; a < 3; a++) ram.w32(obj + VEC5 + 4 * a, ram.s16(entity + 0xc + 2 * a) << 8);
+    const p = [0, 0, 0];
+    this.pathEval(obj, 0, p);
+    for (let a = 0; a < 3; a++) ram.w32(obj + POS + 4 * a, p[a]);
+    const item0 = ram.r32(ram.r32(obj + ENTRY) + ITEM0);
+    if (ram.r32(item0 + 4) === 0x300) this.link(obj, this.lists[4]);
+    return obj;
+  }
+
+  /** Every live object that has something to draw. */
+  views(): ObjectView[] {
+    const out: ObjectView[] = [];
+    const ram = this.ram;
+    const visit = (obj: number) => {
+      for (let o = obj; o; o = ram.r32(o + SIBLING)) {
+        if (ram.r32(o + TAG) !== 1) continue;
+        const record = ram.r32(o + ANIM);
+        if (record && !(ram.r32(o + MODE) & 0x100) && ram.r32(o + STATUS) === 3) {
+          const v = (off: number) => [0, 1, 2].map((a) => ram.r32(o + off + 4 * a));
+          out.push({
+            id: o,
+            kind: ram.u8at(record),
+            record,
+            eid: ram.eidAt(record + 4),
+            frame: ram.r32(o + ANIM_FRAME) >>> 8,
+            position: v(POS).map((x) => x / 256),
+            rotation: v(ROT),
+            scale: v(SCALE).map((x) => x / 4096),
+          });
+        }
+        visit(ram.r32(o + CHILD));
+      }
+    };
+    for (let i = 0; i < 8; i++) visit(ram.r32(this.lists[i] + 4));
+    return out;
+  }
+
+  /** One 30 Hz game frame: every object runs its scripts and physics (gool_update_all). */
+  tick(camera: number[]): void {
+    for (let a = 0; a < 3; a++) this.ram.w32(this.player + POS + 4 * a, Math.round(camera[a] * 256));
+    this.ram.w32(this.player + FRAME_UPDATED, this.frameCount);
+    for (let i = 0; i < 8; i++) this.listForeach(this.lists[i], (o) => this.objectUpdate(o));
+    this.frameCount++;
+    this.gameTimer++;
+  }
+
+  // ------------------------------------------------------------------------------------------------- lists
+
+  /** First object under a list header (tag 2) or an object. */
+  private first(node: number): number {
+    return this.ram.r32(node) === 2 ? this.ram.r32(node + 4) : this.ram.r32(node + CHILD);
+  }
+  private setFirst(node: number, obj: number): void {
+    this.ram.w32(this.ram.r32(node) === 2 ? node + 4 : node + CHILD, obj);
+  }
+
+  /** Moves obj to the front of parent's children. */
+  private link(obj: number, parent: number): void {
+    const ram = this.ram;
+    const old = ram.r32(obj + PARENT);
+    if (old) {
+      let o = this.first(old);
+      if (o === obj) this.setFirst(old, ram.r32(obj + SIBLING));
+      else {
+        for (; o && ram.r32(o + SIBLING) !== obj; o = ram.r32(o + SIBLING));
+        if (o) ram.w32(o + SIBLING, ram.r32(obj + SIBLING));
+      }
+    }
+    ram.w32(obj + PARENT, parent);
+    ram.w32(obj + SIBLING, this.first(parent));
+    this.setFirst(parent, obj);
+  }
+
+  /** gool_list_foreach: top-level objects, then their children depth first; a result of -0x19 kills the object. */
+  private listForeach(list: number, fn: (obj: number) => number): void {
+    const ram = this.ram;
+    const walk = (obj: number) => {
+      if (fn(obj) === DONE) {
+        this.kill(obj, false);
+        return;
+      }
+      for (let c = ram.r32(obj + CHILD); c && ram.r32(c) !== 0; ) {
+        const next = ram.r32(c + SIBLING);
+        walk(c);
+        c = next;
+      }
+    };
+    for (let o = this.first(list); o; ) {
+      const next = ram.r32(o + SIBLING);
+      walk(o);
+      o = next;
+    }
+  }
+
+  /** gool_tree_foreach: depth first, stops at the first non-zero result. */
+  private treeFind(node: number, fn: (obj: number) => number): number {
+    if (!node) return 0;
+    if (this.ram.r32(node) !== 2) {
+      const r = fn(node);
+      if (r) return r;
+    }
+    for (let c = this.first(node); c; ) {
+      const next = this.ram.r32(c + SIBLING);
+      const r = this.treeFind(c, fn);
+      if (r) return r;
+      c = next;
+    }
+    return 0;
+  }
+
+  /** Children first, then the node (FUN_8001b6f0). */
+  private postorder(obj: number, fn: (o: number) => void): void {
+    for (let c = this.ram.r32(obj + CHILD); c; ) {
+      const next = this.ram.r32(c + SIBLING);
+      this.postorder(c, fn);
+      c = next;
+    }
+    fn(obj);
+  }
+
+  private freeObject(reclaim: boolean): number {
+    let obj = this.first(this.lists[8]);
+    while (!obj && reclaim) {
+      const victim = this.treeFind(this.lists[3], (o) => (this.ram.r32(o + STATE_FLAGS) & 0x80000 ? o : 0));
+      if (!victim) break;
+      this.kill(victim, false);
+      obj = this.first(this.lists[8]);
+    }
+    return obj;
+  }
+
+  // -------------------------------------------------------------------------------------- object life cycle
+
+  private copyLight(obj: number, zone: number): void {
+    const h = this.ram.r32((zone || this.currentZone) + ITEM0);
+    for (let i = 0; i < 0x30; i += 4) this.ram.w32(obj + LIGHT + i, this.ram.r32(h + 0x318 + i));
+  }
+
+  /** gool_object_spawn: a new object as the first child of `parent`. Returns the object or an error code. */
+  private spawn(parent: number, type: number, subtype: number, argc: number, argv: number, reclaim: boolean): number {
+    if (type === 0 && subtype === 0) return -0x16; // Crash
+    const obj = this.freeObject(reclaim);
+    if (!obj) return -0x16;
+    this.link(obj, parent);
+    this.ram.w32(obj + STATUS, 3);
+    const r = this.objectInit(obj, type, subtype, argc, argv);
+    this.copyLight(obj, this.ram.r32(obj + ZONE));
+    return r < -0xfe ? obj : r;
+  }
+
+  /** gool_object_init: clears the object, takes position from an object parent, picks the GOOL entry and state. */
+  private objectInit(obj: number, type: number, subtype: number, argc: number, argv: number): number {
+    const ram = this.ram;
+    for (let o = BOX; o < OBJECT_SIZE; o += 4) if (o < PARENT || o > CHILD) ram.w32(obj + o, 0);
+    ram.w32(obj + LIGHT_CODE, 0xffff);
+    ram.w32(obj + SOUND, -2);
+    ram.w32(obj + TAG, 1);
+    const parent = ram.r32(obj + PARENT);
+    if (ram.r32(parent) === 1) {
+      ram.w32(obj + ZONE, ram.r32(parent + ZONE));
+      for (let o = 0; o < 0x24; o += 4) ram.w32(obj + POS + o, ram.r32(parent + POS + o));
+    } else {
+      for (let a = 0; a < 3; a++) ram.w32(obj + SCALE + 4 * a, 0x1000);
+    }
+    if (type < 6 ? type >= 4 : type === 0x1d) ram.w32(obj + ZONE, 0);
+    if (ram.r32(obj + STATUS) !== 3) return -0xe;
+    const slot = this.header + 0x14 + 4 * type;
+    if (type >= 0x40 || ram.r32(slot) === NULL_EID) return -0xe;
+    const entry = ram.resolve(slot);
+    if (!entry || ram.r32(entry + 8) !== 11) return -0xe;
+    ram.w32(obj + ENTRY, entry);
+    ram.w32(obj + VARS, obj);
+    ram.w32(obj + PLAYER, this.player);
+    ram.w32(obj + SUBTYPE, subtype);
+    const item0 = ram.r32(entry + ITEM0);
+    const state = ram.u16(ram.r32(entry + ITEM3) + 2 * (ram.r32(item0 + 0x10) + subtype));
+    if (state === 0xff) return -0x1b;
+    return this.changeState(obj, state, argc, argv) < -0xfe ? OK : -0xe;
+  }
+
+  /** FUN_8001cdd0: kills obj and its children and returns them to the free list. */
+  private kill(obj: number, notify: boolean): void {
+    const ram = this.ram;
+    if (!obj || obj === this.player || ram.r32(obj + TAG) !== 1) return;
+    if (notify) this.sendEvent(0, obj, 0x1a00, 0, 0);
+    for (let c = ram.r32(obj + CHILD); c; ) {
+      const next = ram.r32(c + SIBLING);
+      this.kill(c, notify);
+      c = next;
+    }
+    const flags = this.entityFlags + 4 * ((ram.r32(obj + ENTITY_ID) >> 8) & 0xfff);
+    ram.w32(flags, ram.r32(flags) & ~1);
+    ram.w32(obj + TAG, 0);
+    ram.w32(obj + STATUS, 0);
+    this.link(obj, this.lists[8]);
+  }
+
+  private push(obj: number, v: number): void {
+    const sp = this.ram.r32(obj + SP);
+    this.ram.w32(sp, v);
+    this.ram.w32(obj + SP, sp + 4);
+  }
+  private pop(obj: number): number {
+    const sp = this.ram.r32(obj + SP) - 4;
+    this.ram.w32(obj + SP, sp);
+    return this.ram.r32(sp);
+  }
+
+  /** FUN_8001d914: a call frame [tag, return pc, packed sp/fp offsets]; argc arguments below it are dropped on return. */
+  private pushFrame(obj: number, argc: number, tag: number): void {
+    const ram = this.ram;
+    const sp = ram.r32(obj + SP);
+    const fp = ram.r32(obj + FP);
+    ram.w32(obj + FP, sp);
+    this.push(obj, tag);
+    this.push(obj, ram.r32(obj + PC));
+    this.push(obj, ((sp - 4 * argc - obj - VARS) & 0xffff) | ((fp - obj - VARS) << 16));
+  }
+
+  /** gool_object_change_state. */
+  private changeState(obj: number, state: number, argc: number, argv: number): number {
+    const ram = this.ram;
+    const pending = ram.r32(obj + PENDING);
+    if (state === 0xff || ram.r32(obj + MODE) & 0x10000000) return -0xe;
+    ram.w32(obj + STATE, state);
+    const entry = ram.r32(obj + ENTRY);
+    const d = ram.r32(entry + ITEM4) + 16 * state;
+    ram.w32(obj + STATE_MASK, ram.r32(d + 4));
+    const code = ram.resolve(ram.r32(entry + ITEM2) + 4 * ram.u16(d + 8));
+    ram.w32(obj + CODE, code);
+    const at = (o: number) => (ram.u16(d + o) === 0x3fff ? 0 : ram.r32(code + ITEM1) + 4 * ram.u16(d + o));
+    ram.w32(obj + PC, at(0xe));
+    ram.w32(obj + EVENT, at(0xa));
+    ram.w32(obj + TRANS, at(0xc));
+    ram.w32(obj + PENDING, 0);
+    ram.w32(obj + FP, obj + VARS);
+    ram.w32(obj + SP, obj + VARS + 4 * ram.r32(ram.r32(entry + ITEM0) + 0xc));
+    ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) | 0x20020);
+    ram.w32(obj + STATE_FLAGS, ram.r32(d));
+    for (let i = 0; i < argc; i++) this.push(obj, ram.r32(argv + 4 * i));
+    this.pushFrame(obj, argc, 0xffff);
+    if (!pending) this.push(obj, 0);
+    else {
+      this.pushFrame(obj, 0, 0xffff);
+      ram.w32(obj + PC, pending);
+      const r = this.interpret(obj, 0x13, null);
+      if (r > OK) return r;
+    }
+    ram.w32(obj + FRAME_ENTERED, this.frameCount);
+    const trans = ram.r32(obj + TRANS);
+    if (trans) {
+      if (obj !== this.current) return OK;
+      this.pushFrame(obj, 0, 0xffff);
+      ram.w32(obj + PC, trans);
+      const r = this.interpret(obj, 3, null);
+      if (r > OK) return r;
+    }
+    return OK;
+  }
+
+  /** gool_object_update: trans block every frame, the code block once its animation wait is over, then physics. */
+  private objectUpdate(obj: number): number {
+    const ram = this.ram;
+    if (ram.r32(obj + STATUS) !== 3) return -0xff;
+    this.current = obj;
+    try {
+      const mode = ram.r32(obj + MODE);
+      if (mode & 0x10000000 && ram.r32(obj + LOCK) !== 0) {
+        const left = ram.r32(obj + LOCK) - 1;
+        ram.w32(obj + LOCK, left);
+        if (!left) ram.w32(obj + MODE, mode & ~0x10000000);
+        return OK;
+      }
+      ram.w32(obj + FRAME_UPDATED, this.frameCount);
+      const trans = ram.r32(obj + TRANS);
+      if (trans) {
+        const sp = ram.r32(obj + SP);
+        const fp = ram.r32(obj + FP);
+        ram.w32(obj + FP, sp);
+        this.push(obj, 0xffff);
+        this.push(obj, ram.r32(obj + PC));
+        this.push(obj, ((sp - obj - VARS) & 0xffff) | ((fp - obj - VARS) << 16));
+        ram.w32(obj + PC, trans);
+        const r = this.interpret(obj, 3, null);
+        if (r > OK) return r;
+      }
+      const wait = ram.r32(ram.r32(obj + SP) - 4);
+      if (wait >>> 24 <= ((this.frameCount - (wait & 0xffffff)) >>> 0)) {
+        ram.w32(obj + SP, ram.r32(obj + SP) - 4);
+        const r = this.interpret(obj, 4, null);
+        if (r > OK) return r;
+      }
+      this.physics(obj);
+      ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) & ~0x20);
+      return OK;
+    } finally {
+      this.current = 0;
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------ events
+
+  private argBuffer(values: number[]): number {
+    this.argsSlot = (this.argsSlot + 1) & 7;
+    const a = this.args + 32 * this.argsSlot;
+    values.forEach((v, i) => this.ram.w32(a + 4 * i, v));
+    return a;
+  }
+
+  /** gool_send_event(sender, target, event, argc, argv). */
+  private sendEvent(sender: number, target: number, event: number, argc: number, argv: number): number {
+    const ram = this.ram;
+    if (!target || ram.r32(target + TAG) !== 1 || !ram.r32(target + ENTRY)) {
+      if (sender) ram.w32(sender + RESULT, 0);
+      return OK;
+    }
+    if (sender) ram.w32(sender + RESULT, 1);
+    ram.w32(target + SENDER, sender);
+    let r = -0x1a;
+    let state = 0;
+    if (ram.r32(target + EVENT)) {
+      this.push(target, event);
+      this.push(target, argv);
+      const sp = ram.r32(target + SP);
+      const fp = ram.r32(target + FP);
+      ram.w32(target + FP, sp);
+      this.push(target, 0xffff);
+      this.push(target, ram.r32(target + PC));
+      this.push(target, ((sp - 8 - target - VARS) & 0xffff) | ((fp - target - VARS) << 16));
+      ram.w32(target + PC, ram.r32(target + EVENT));
+      const result = [0, 0];
+      r = this.interpret(target, 8, result);
+      if (r !== -0x1a) {
+        if (r > OK) return r;
+        state = result[0];
+      }
+      if (sender) ram.w32(sender + RESULT, result[1]);
+    }
+    const entry = ram.r32(target + ENTRY);
+    if (r > OK) {
+      const events = ram.r32(ram.r32(entry + ITEM0) + 0x10);
+      state = event >> 8 < events ? ram.u16(ram.r32(entry + ITEM3) + 2 * (event >> 8)) : 0xff;
+      if (sender) ram.w32(sender + RESULT, Number(state !== 0xff));
+      if (state & 0x8000) {
+        ram.w32(target + LAST_EVENT, event);
+        for (let i = 0; i < argc; i++) this.push(target, ram.r32(argv + 4 * i));
+        this.pushFrame(target, argc, 0xffff);
+        ram.w32(target + PC, ram.r32(entry + ITEM1) + 4 * (state & 0x7fff));
+        return this.interpret(target, 3, null);
+      }
+    }
+    if (state === 0xff) return OK;
+    let mask = ram.r32(target + STATE_MASK);
+    if (event === 0x1800 || event === 0x1900 || event === 0x2500) mask &= ~2;
+    if (!(mask & ram.r32(ram.r32(entry + ITEM4) + 16 * state))) {
+      ram.w32(target + LAST_EVENT, event);
+      if (event === 0x1800 || event === 0x1900) ram.w32(target + FLAGS, ram.r32(target + FLAGS) | 0x10000);
+      this.changeState(target, state, argc, argv);
+      return OK;
+    }
+    if (sender) ram.w32(sender + RESULT, 0);
+    return OK;
+  }
+
+  /** World-space bounding box of an object: [min x, y, z, max x, y, z]. */
+  private box(obj: number): number[] {
+    const r = this.ram;
+    return [0, 1, 2, 3, 4, 5].map((i) => r.r32(obj + POS + 4 * (i % 3)) + r.r32(obj + BOX + 4 * i));
+  }
+
+  /** FUN_80024cc8: delivers a broadcast to one object if it passes the filter. */
+  private broadcastTo(target: number, sender: number, event: number, argc: number, argv: number, filter: number): void {
+    const ram = this.ram;
+    const category = () => ram.r32(ram.r32(ram.r32(target + ENTRY) + ITEM0) + 4);
+    if (filter >= 3 && category() !== 0x300 && category() !== 0x400) return;
+    if (filter !== 0) {
+      const s = this.box(sender);
+      let hit: boolean;
+      if (filter === 2 || filter === 3) {
+        const p = [0, 1, 2].map((a) => ram.r32(target + POS + 4 * a));
+        hit = p[0] >= s[0] && p[1] >= s[1] && p[2] >= s[2] && p[0] < s[3] && p[1] < s[4] && p[2] < s[5];
+      } else {
+        const t = this.box(target);
+        hit = t[1] <= s[4] && s[1] < t[4] && s[0] < t[3] && s[2] < t[5] && t[0] <= s[3] && t[2] <= s[5];
+      }
+      if (!hit) return;
+    }
+    this.sendEvent(sender, target, event, argc, argv);
+  }
+
+  // -------------------------------------------------------------------------------------------- the interpreter
+
+  /** gool_operand_ref: decodes a 12-bit operand to an address. */
+  private ref(obj: number, op: number): number {
+    const ram = this.ram;
+    if (!(op & 0x800)) return ram.r32(ram.r32(obj + (op & 0x400 ? CODE : ENTRY)) + ITEM2) + 4 * (op & 0x3ff);
+    if (!(op & 0x400)) {
+      if (!(op & 0x200)) return this.immediate((op << 23) >> 15);
+      if (!(op & 0x100)) return this.immediate((op << 24) >> 20);
+      if (!(op & 0x80)) return ram.r32(obj + FP) + ((op << 25) >> 23);
+      return op === 0xbe0 ? 0 : 1; // 0xBF0: "two values on the stack" marker, never dereferenced
+    }
+    if (op & 0x200) {
+      if ((op & 0x1ff) === 0x1f) {
+        const sp = ram.r32(obj + SP) - 4;
+        ram.w32(obj + SP, sp);
+        return sp;
+      }
+      return obj + VARS + 4 * (op & 0x1ff);
+    }
+    const link = ram.r32(obj + VARS + ((op >> 4) & 0x1c));
+    return link ? link + VARS + 4 * (op & 0x3f) : 0;
+  }
+
+  private immediate(v: number): number {
+    this.immSlot ^= 1;
+    const a = this.imm + 4 * this.immSlot;
+    this.ram.w32(a, v);
+    return a;
+  }
+
+  /** Source operand: own variable, stack (pops) or anything gool_operand_ref decodes. */
+  private src(obj: number, op: number): number {
+    return this.ref(obj, op & 0xfff);
+  }
+
+  /** Destination operand: like src, but the stack pushes. */
+  private dst(obj: number, op: number): number {
+    if ((op & 0xfff) === 0xe1f) {
+      const sp = this.ram.r32(obj + SP);
+      this.ram.w32(obj + SP, sp + 4);
+      return sp;
+    }
+    return this.ref(obj, op & 0xfff);
+  }
+
+  /** 6-bit variable field (0x1F = stack): branch conditions, 0x18, 0x87. */
+  private varRef(obj: number, index: number, push: boolean): number {
+    if (index !== 0x1f) return obj + VARS + 4 * index;
+    const sp = this.ram.r32(obj + SP);
+    this.ram.w32(obj + SP, push ? sp + 4 : sp - 4);
+    return push ? sp : sp - 4;
+  }
+
+  private sin(a: number): number {
+    a &= 0xfff;
+    const t = this.trig.sin;
+    if (a < 0x800) return a < 0x400 ? t[a] : t[0x800 - a];
+    return a < 0xc00 ? -t[a - 0x800] : -t[0x1000 - a];
+  }
+  private cos(a: number): number {
+    return this.sin(a + 0x400);
+  }
+
+  /** FUN_8004301c: angle of the vector (x, z); 4096 = a full turn. */
+  private atan2(x: number, z: number): number {
+    const negZ = z < 0, negX = x < 0;
+    z = Math.abs(z);
+    x = Math.abs(x);
+    if (!x && !z) return 0;
+    let r: number;
+    if (x < z) r = this.trig.atan[Math.min(1024, x & 0x7fe00000 ? Math.trunc(x / (z >> 10)) : Math.trunc((x << 10) / z))];
+    else r = 0x400 - this.trig.atan[Math.min(1024, z & 0x7fe00000 ? Math.trunc(z / (x >> 10)) : Math.trunc((z << 10) / x))];
+    if (negZ) r = 0x800 - r;
+    return negX ? -r : r;
+  }
+
+  private randMod(n: number): number {
+    if (!n) return 0;
+    this.seed = (Math.imul(this.seed, 0x41c64e6d) + 0x3039) >>> 0;
+    return (Math.floor(this.seed / 15) % 0x7ffffff) % n;
+  }
+
+  /** x * frame time / 1024, the way the game scales speeds per frame. */
+  private perFrame(x: number): number {
+    return Math.trunc(Math.imul(x, Math.min(this.dt, 0x66)) / 1024);
+  }
+
+  /** FUN_800243a0: turns angle `from` toward `to` by rate per second; sets status bits on obj. */
+  private turn(from: number, to: number, rate: number, obj: number): number {
+    const ram = this.ram;
+    const full = Math.imul(rate, Math.min(this.dt, 0x66));
+    let step = Math.trunc(full / 1024);
+    from &= 0xfff;
+    to &= 0xfff;
+    let d = to - from;
+    if (Math.abs(d) > 0x800) d = d < 1 ? d + 0x1000 : d - 0x1000;
+    let dist = Math.abs(d);
+    if (obj && ram.r32(obj + MODE) & 0x20000000 && dist < step * 4) {
+      if (dist < step * 2) step = dist < step ? step >> 3 : step >> 2;
+      else step = dist < step * 3 ? step >> 1 : (step * 3) >> 2;
+    }
+    if (dist < step) {
+      if (obj) ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) | 0x800);
+      return to;
+    }
+    dist = Math.abs(dist);
+    if (dist === 0x800 && to > 0x7ff) d = -d;
+    if (d < 0) {
+      if (obj) ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) | 8);
+      return (from - step) & 0xfff;
+    }
+    if (obj) ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) & ~8);
+    return (from + step) & 0xfff;
+  }
+
+  /** FUN_80024528: the "alternate turn" (mode 0x80000). */
+  private turnAlt(from: number, to: number, rate: number, obj: number): number {
+    const step = Math.trunc(Math.imul(rate, Math.min(this.dt, 0x66)) / 1024);
+    let d = (to & 0xfff) - (from & 0xfff);
+    if (Math.abs(d) > 0x800) d = d < 1 ? d + 0x1000 : d - 0x1000;
+    if (d !== 0 && (Math.abs(step) <= Math.abs(d) || (step ^ d) < 0)) return ((from & 0xfff) + step) & 0xfff;
+    if (obj) this.ram.w32(obj + FLAGS, this.ram.r32(obj + FLAGS) | 0x800);
+    return to & 0xfff;
+  }
+
+  /** FUN_80029b90: cheap 3D distance (largest axis + a quarter of the other two). */
+  private distance(a: number[], b: number[]): number {
+    const d = [0, 1, 2].map((i) => Math.abs(a[i] - b[i]));
+    if (d[0] >= d[1] && d[0] >= d[2]) return ((d[1] + d[2]) >> 2) + d[0];
+    if (d[1] >= d[0] && d[1] >= d[2]) return ((d[0] + d[2]) >> 2) + d[1];
+    return ((d[1] + d[0]) >> 2) + d[2];
+  }
+
+  private vec(a: number): number[] {
+    return [this.ram.r32(a), this.ram.r32(a + 4), this.ram.r32(a + 8)];
+  }
+  private setVec(a: number, v: number[]): void {
+    for (let i = 0; i < 3; i++) this.ram.w32(a + 4 * i, v[i]);
+  }
+
+  /** gool_interpret(obj, flags, event result). Returns OK, DONE (-0x19), -0x1a (event not handled) or an error. */
+  private interpret(obj: number, flags: number, eventResult: number[] | null): number {
+    const ram = this.ram;
+    let cond = 0;
+    for (let steps = 0; steps < MAX_STEPS; steps++) {
+      const pc = ram.r32(obj + PC);
+      ram.w32(obj + PC, pc + 4);
+      const w = ram.r32(pc);
+      const op = w >>> 24;
+      const A = (w >>> 12) & 0xfff;
+      const B = w & 0xfff;
+      const sp = () => ram.r32(obj + SP);
+      // two-operand ops: A is read (and popped) first, then B
+      const two = (): [number, number] => {
+        const a = ram.r32(this.src(obj, A));
+        return [a, ram.r32(this.src(obj, B))];
+      };
+      const store = (v: number) => {
+        const d = this.dst(obj, B);
+        if (d) ram.w32(d, v);
+      };
+      switch (op) {
+        case 0x00: { const [a, b] = two(); this.push(obj, (b + a) | 0); break; }
+        case 0x01: { const [a, b] = two(); this.push(obj, (b - a) | 0); break; }
+        case 0x02: { const [a, b] = two(); this.push(obj, Math.imul(a, b)); break; }
+        case 0x03: { const [a, b] = two(); this.push(obj, a ? Math.trunc(b / a) | 0 : 0); break; }
+        case 0x04: { const [a, b] = two(); this.push(obj, Number(a === b)); break; }
+        case 0x05: { const [a, b] = two(); this.push(obj, Number(b !== 0 && a !== 0)); break; }
+        case 0x06: { const [a, b] = two(); this.push(obj, Number(b !== 0 || a !== 0)); break; }
+        case 0x07: { const [a, b] = two(); this.push(obj, a & b); break; }
+        case 0x08: { const [a, b] = two(); this.push(obj, a | b); break; }
+        case 0x09: { const [a, b] = two(); this.push(obj, Number(b < a)); break; }
+        case 0x0a: { const [a, b] = two(); this.push(obj, Number(b <= a)); break; }
+        case 0x0b: { const [a, b] = two(); this.push(obj, Number(b > a)); break; }
+        case 0x0c: { const [a, b] = two(); this.push(obj, Number(b >= a)); break; }
+        case 0x0d: { const [a, b] = two(); this.push(obj, a ? b % a | 0 : 0); break; }
+        case 0x0e: { const [a, b] = two(); this.push(obj, a ^ b); break; }
+        case 0x0f: { const [a, b] = two(); this.push(obj, Number((a & b) === a)); break; }
+        case 0x10: { const [a, b] = two(); this.push(obj, (this.randMod((a - b) | 0) + b) | 0); break; }
+        case 0x11: store(ram.r32(this.src(obj, A))); break;
+        case 0x12: store(Number(ram.r32(this.src(obj, A)) === 0)); break;
+        case 0x13:
+        case 0x22:
+        case 0x25: {
+          let step = 0x100, target: number;
+          if (A === 0xbf0) {
+            step = this.pop(obj);
+            target = this.pop(obj);
+          } else target = ram.r32(this.src(obj, A));
+          const pb = this.src(obj, B);
+          if (op === 0x13) {
+            if (!pb) break;
+            const v = ram.r32(pb);
+            let next: number, speed: number;
+            if (target < 0) {
+              next = v - step;
+              if (next <= target) next = -2 * step - target;
+              speed = -Math.abs(next);
+            } else {
+              next = v + step;
+              if (target <= next) next = 2 * step - target;
+              speed = Math.abs(next);
+            }
+            store(next);
+            this.push(obj, speed);
+          } else if (!pb) this.push(obj, 0);
+          else if (op === 0x22) {
+            const v = ram.r32(pb), s = Math.abs(step), d = target - v;
+            this.push(obj, s > 0 && Math.abs(d) < s ? target : v + (d < 1 ? -s : s));
+          } else this.push(obj, this.turn(ram.r32(pb), target, step, 0));
+          break;
+        }
+        case 0x14: store(this.src(obj, A)); break;
+        case 0x15: {
+          const [a, b] = two();
+          this.push(obj, a < 0 ? b >> (-a & 31) : b << (a & 31));
+          break;
+        }
+        case 0x16:
+        case 0x26: {
+          const pa = this.src(obj, A);
+          const pb = this.src(obj, B);
+          if (!pb) break;
+          if (op === 0x26) {
+            this.push(obj, pb);
+            if (pa) this.push(obj, pa);
+          } else {
+            const a = pa ? ram.r32(pa) : 0;
+            this.push(obj, ram.r32(pb));
+            if (pa) this.push(obj, a);
+          }
+          break;
+        }
+        case 0x17: store(~ram.r32(this.src(obj, A))); break;
+        case 0x18: {
+          const d = this.varRef(obj, (w >>> 14) & 0x3f, true);
+          ram.w32(d, (w & 0x3fff) === 0x3fff ? 0 : ram.r32(ram.r32(obj + ENTRY) + ITEM1) + 4 * (w & 0x3fff));
+          break;
+        }
+        case 0x19: store(Math.abs(ram.r32(this.src(obj, A))) | 0); break;
+        case 0x1a: this.push(obj, 0); break; // controller: no buttons held
+        case 0x1b: { const [a, b] = two(); this.push(obj, (b + this.perFrame(a)) | 0); break; }
+        case 0x1c: this.misc(obj, w); break;
+        case 0x1d: {
+          const a = ram.r32(this.src(obj, A));
+          const b = ram.r32(this.src(obj, B));
+          if (!a) {
+            this.push(obj, 0);
+            break;
+          }
+          const big = a > 0xffff;
+          const s = this.sin((Math.trunc((b << 11) / a) | 0) - 0x400);
+          this.push(obj, Math.imul((s + 0x1000) >> (big ? 2 : 0), a) >> (big ? 11 : 13));
+          break;
+        }
+        case 0x1e: { const [a, b] = two(); this.push(obj, b ? ((a + this.gameTimer) | 0) % b : 0); break; }
+        case 0x1f: this.push(obj, ram.r32(this.globals + 4 * ((ram.r32(this.src(obj, B)) >> 8) & 0xff))); break;
+        case 0x20: {
+          const v = ram.r32(this.src(obj, A));
+          ram.w32(this.globals + 4 * ((ram.r32(this.src(obj, B)) >> 8) & 0xff), v);
+          break;
+        }
+        case 0x21: {
+          const [a, b] = two();
+          let d = (a & 0xfff) - (b & 0xfff);
+          if (Math.abs(d) > 0x800) d = d < 1 ? d + 0x1000 : d - 0x1000;
+          this.push(obj, d);
+          break;
+        }
+        case 0x23: {
+          const link = ram.r32(obj + VARS + ((w >>> 10) & 0x1c));
+          this.push(obj, ram.u16(link + LIGHT + ((w >>> 14) & 0x7e)));
+          break;
+        }
+        case 0x24: {
+          const link = ram.r32(obj + VARS + ((w >>> 10) & 0x1c));
+          ram.w16(link + LIGHT + 2 * ((w >>> 15) & 0x3f), ram.r32(this.src(obj, B)));
+          break;
+        }
+        case 0x27: {
+          const a = ram.r32(this.src(obj, A));
+          const d = this.dst(obj, B);
+          if (d) ram.w32(d, ram.r32(ram.r32(obj + ENTRY) + ITEM5) + 4 * (a >>> 8));
+          break;
+        }
+        case 0x80:
+        case 0x81:
+          break;
+        case 0x82:
+        case 0x88:
+        case 0x89: {
+          const kind = (w >>> 22) & 3;
+          const test = (w >>> 20) & 3;
+          if (test === 0) cond = 1;
+          else if (test === 1) cond = ram.r32(this.varRef(obj, (w >>> 14) & 0x3f, false));
+          else if (test === 2) cond = Number(ram.r32(this.varRef(obj, (w >>> 14) & 0x3f, false)) === 0);
+          if (op !== 0x82 && !(flags & 8)) return -0xe;
+          const branch = () => {
+            ram.w32(obj + PC, ram.r32(obj + PC) + ((w << 22) >> 20));
+            ram.w32(obj + SP, sp() - ((w >>> 8) & 0x3c));
+          };
+          if (op === 0x82) {
+            if (!cond) break;
+            if (kind === 0) branch();
+            else if (kind === 1) {
+              let mask = ram.r32(obj + STATE_MASK);
+              const effect = ram.r32(obj + EFFECT);
+              if (effect >= 2 && effect <= 4) mask |= 0x1002;
+              const state = w & 0x3fff;
+              if (!(mask & ram.r32(ram.r32(ram.r32(obj + ENTRY) + ITEM4) + 16 * state))) {
+                const r = this.changeState(obj, state, 0, 0);
+                if (r < -0xfe && flags & 2) return r;
+                ram.w32(obj + SP, sp() - 4);
+              }
+            } else if (kind === 2) {
+              const r = this.ret(obj);
+              if (flags & 8) {
+                if (!(flags & 0x20)) return -0x1a;
+                if (eventResult) eventResult[0] = 0xff;
+                return OK;
+              }
+              if (flags & 1 || r.result > OK) {
+                if (flags & 0x10 && r.result < -0xfe) this.push(obj, 0);
+                return r.result;
+              }
+              if (r.saved !== 0xffff) flags = (flags & 0xffff0000) | r.saved;
+            }
+            break;
+          }
+          // 0x88 / 0x89: accept or reject an event (event handler mode only)
+          if (!cond) {
+            if (kind === 0) branch();
+            break;
+          }
+          flags |= 0x20;
+          if (eventResult) eventResult[1] = Number(op !== 0x88);
+          if (kind === 1 || kind === 2) {
+            const r = this.ret(obj);
+            if (r.result > OK) return r.result;
+            if (eventResult) eventResult[0] = kind === 1 ? w & 0x3fff : 0xff;
+            return OK;
+          }
+          break;
+        }
+        case 0x83:
+        case 0x84: {
+          if (op === 0x83) {
+            ram.w32(obj + ANIM_FRAME, (w & 0x7f) << 8);
+            ram.w32(obj + ANIM, ram.r32(ram.r32(obj + ENTRY) + ITEM5) + ((w >>> 5) & 0x7fc));
+          } else ram.w32(obj + ANIM_FRAME, ram.r32(this.src(obj, B)));
+          this.push(obj, (((w >>> 16) & 0x3f) << 24) | (this.frameCount & 0xffffff));
+          const dir = (w >>> 22) & 3;
+          const sx = ram.r32(obj + SCALE);
+          if ((dir === 0 && sx < 0) || (dir === 1 && sx > 0) || dir === 2) ram.w32(obj + SCALE, -sx);
+          const mode = ram.r32(obj + MODE);
+          if (op === 0x84 || (mode & 0x18 && (!this.far(obj) || mode < 0))) this.updateBox(obj);
+          if (flags & 4) return OK;
+          break;
+        }
+        case 0x85: this.vectorOp(obj, w); break;
+        case 0x86: {
+          const s = sp();
+          const fp = ram.r32(obj + FP);
+          ram.w32(obj + FP, s);
+          this.push(obj, flags);
+          this.push(obj, ram.r32(obj + PC));
+          this.push(obj, ((s - ((w >>> 18) & 0x3c) - obj - VARS) & 0xffff) | ((fp - obj - VARS) << 16));
+          ram.w32(obj + PC, (w & 0x3fff) === 0x3fff ? 0 : ram.r32(ram.r32(obj + ENTRY) + ITEM1) + 4 * (w & 0x3fff));
+          flags &= ~9;
+          break;
+        }
+        case 0x87:
+        case 0x8f:
+        case 0x90: {
+          const target = op === 0x8f ? 0 : ram.r32(obj + VARS + ((w >>> 19) & 0x1c));
+          const pb = this.src(obj, B);
+          ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) & ~0x20000);
+          const enabled = ram.r32(this.varRef(obj, (w >>> 12) & 0x3f, false));
+          const argc = (w >>> 18) & 7;
+          if (!enabled || (op !== 0x8f && !target) || !pb) ram.w32(obj + RESULT, 0);
+          else {
+            const values = Array.from({ length: argc }, (_, i) => ram.r32(sp() - 4 * (argc - i)));
+            const argv = this.argBuffer(values);
+            const event = ram.r32(pb);
+            if (op === 0x87) this.sendEvent(obj, target, event, argc, argv);
+            else {
+              const filter = (w >>> 21) & 7;
+              const deliver = (t: number) => this.broadcastTo(t, obj, event, argc, argv, filter);
+              if (op === 0x8f) {
+                for (let i = 0; i < 8; i++) {
+                  for (let o = this.first(this.lists[i]); o; ) {
+                    const next = ram.r32(o + SIBLING);
+                    this.postorder(o, deliver);
+                    o = next;
+                  }
+                }
+              } else {
+                for (let c = this.first(target); c; ) {
+                  const next = ram.r32(c + SIBLING);
+                  for (let g = ram.r32(c + CHILD); g; ) {
+                    const after = ram.r32(g + SIBLING);
+                    this.postorder(g, deliver);
+                    g = after;
+                  }
+                  deliver(c);
+                  c = next;
+                }
+              }
+            }
+          }
+          if (!(ram.r32(obj + FLAGS) & 0x20000)) ram.w32(obj + SP, sp() - ((w >>> 16) & 0x1c));
+          else {
+            if (flags & 2) return OK;
+            ram.w32(obj + SP, sp() - 4);
+          }
+          break;
+        }
+        case 0x8a:
+        case 0x91: {
+          let count = w & 0x3f;
+          const argc = (w >>> 20) & 0xf;
+          let drop = argc;
+          if (!count) {
+            drop = argc + 1;
+            count = ram.r32(sp() - 4 * drop);
+          }
+          for (let i = 0; i < count; i++) {
+            const child = this.spawn(obj, (w >>> 12) & 0xff, (w >>> 6) & 0x3f, argc, sp() - 4 * argc, op === 0x91);
+            if (child < -0xfe) {
+              ram.w32(child + CREATOR, obj);
+              ram.w32(obj + RESULT, child);
+            } else ram.w32(obj + RESULT, 0);
+          }
+          ram.w32(obj + SP, sp() - 4 * drop);
+          break;
+        }
+        case 0x8b: {
+          // entry paging (load / check / unload entries): everything is resident here
+          const what = ram.r32(this.ref(obj, A));
+          const pb = this.ref(obj, B);
+          if (what === 1 || what === 2 || what === 6) ram.w32(obj + RESULT, 0);
+          else if (what === 3 || what === 4) this.push(obj, 0);
+          else if (what === 5) {
+            const n = ram.r32(pb);
+            ram.w32(obj + SP, sp() - 4 * n);
+            this.push(obj, 0);
+          }
+          break;
+        }
+        case 0x8c: // play a sound
+          this.src(obj, A);
+          this.src(obj, B);
+          ram.w32(obj + SOUND, -2);
+          break;
+        case 0x8d: // sound voice control
+          this.src(obj, B);
+          if ((w >>> 12) & 0x3f) this.varRef(obj, (w >>> 12) & 0x3f, false);
+          break;
+        case 0x8e: this.collision(obj, w); break;
+        default:
+          this.faults++;
+          return -0xe;
+      }
+    }
+    this.faults++;
+    return -0xe;
+  }
+
+  /** The return part of opcode 0x82: unwinds one call frame. */
+  private ret(obj: number): { result: number; saved: number } {
+    const ram = this.ram;
+    const fp = ram.r32(obj + FP);
+    ram.w32(obj + SP, fp + 8);
+    const packed = ram.r32(fp + 8);
+    if (!(packed >>> 16)) return { result: DONE, saved: 0xffff };
+    ram.w32(obj + PC, ram.r32(fp + 4));
+    const saved = ram.u16(fp);
+    ram.w32(obj + SP, obj + VARS + (packed & 0xffff));
+    ram.w32(obj + FP, obj + VARS + (packed >>> 16));
+    return { result: OK, saved };
+  }
+
+  /** FUN_80029c90 against the player: 1 when obj is outside a 0x7D000 x 0xAF000 x 0x7D000 box around it. */
+  private far(obj: number): boolean {
+    const p = this.vec(obj + POS), q = this.vec(this.player + POS);
+    const out = Math.abs(p[0] - q[0]) > 0x7d000 || Math.abs(p[1] - q[1]) > 0xaf000 || Math.abs(p[2] - q[2]) > 0x7d000;
+    if (out) this.ram.w32(obj + FLAGS, this.ram.r32(obj + FLAGS) | 0x8000);
+    return out;
+  }
+
+  /** The SVTX/CVTX frame an animation record points at, as bytes. */
+  private modelFrame(record: number, frame: number): Uint8Array | null {
+    if (this.ram.u8at(record) !== 1) return null;
+    const e = this.nsf.entries.get(this.ram.eidAt(record + 4));
+    return e && (e.type === 1 || e.type === 20) ? e.items[Math.min(frame, e.items.length - 1)] ?? null : null;
+  }
+
+  /** FUN_8001d33c: collision box from the current frame and the scale. */
+  private updateBox(obj: number): void {
+    const ram = this.ram;
+    const record = ram.r32(obj + ANIM);
+    if (!record) return;
+    const scale = this.vec(obj + SCALE);
+    const sx = Math.abs(scale[0]);
+    const s = [sx, scale[1], scale[2], sx, scale[1], scale[2]];
+    if (ram.u8at(record) === 1) {
+      const f = this.modelFrame(record, ram.r32(obj + ANIM_FRAME) >>> 8);
+      if (!f || f.length < 0x2c) return;
+      const dv = new DataView(f.buffer, f.byteOffset, f.byteLength);
+      for (let i = 0; i < 6; i++) ram.w32(obj + BOX + 4 * i, Math.imul(dv.getInt32(0x14 + 4 * i, true) >> 8, s[i]) >> 4);
+    } else {
+      for (let i = 0; i < 3; i++) {
+        const h = Math.imul(i ? scale[i] : sx, 200) >> 4;
+        ram.w32(obj + BOX + 4 * (i + 3), h);
+        ram.w32(obj + BOX + 4 * i, -h);
+      }
+    }
+  }
+
+  /** Opcode 0x1C: operations on a linked object (bits 12-14), sub-op in bits 20-23, 5-bit immediate in bits 15-19. */
+  private misc(obj: number, w: number): void {
+    const ram = this.ram;
+    const pb = this.src(obj, w & 0xfff);
+    const imm = (w << 12) >> 27;
+    const link = ram.r32(obj + VARS + ((w >>> 10) & 0x1c));
+    const flagsOf = (v: number) => this.entityFlags + 4 * ((v >> 8) & 0xfff);
+    switch ((w >>> 20) & 0xf) {
+      case 0:
+        if (pb) this.push(obj, ram.r32(pb) ? ram.r32(ram.r32(pb) + 4 * imm) : 0);
+        break;
+      case 1:
+      case 6: {
+        let p = this.vec(((w >>> 20) & 0xf) === 6 ? pb : obj + POS);
+        let q = this.vec(link + POS);
+        if (imm & 2) {
+          p = [p[0], 0, p[2]];
+          q = [q[0], 0, q[2]];
+        }
+        if (imm & 1) {
+          const d = p.map((v, i) => (v - q[i]) >> 8);
+          this.push(obj, Math.floor(Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])) << 8);
+        } else this.push(obj, this.distance(p, q));
+        break;
+      }
+      case 2: {
+        const p = this.vec(link + POS), q = this.vec(pb);
+        const vertical = ram.r32(obj + MODE) & 0x200200;
+        this.push(obj, this.atan2(q[0] - p[0], vertical ? q[1] - p[1] : q[2] - p[2]) & 0xfff);
+        break;
+      }
+      case 3:
+        this.push(obj, ram.r32(link + VARS + 4 * (ram.r32(pb) >>> 8)));
+        break;
+      case 4: {
+        const index = ram.r32(pb) >>> 8;
+        ram.w32(link + VARS + 4 * index, this.pop(obj));
+        break;
+      }
+      case 5: {
+        const p = this.vec(obj + POS), q = this.vec(link + POS);
+        let d = (this.atan2(q[0] - p[0], q[2] - p[2]) & 0xfff) - (ram.r32(obj + HEADING) & 0xfff);
+        if (Math.abs(d) > 0x7ff) d = -d & 0xfff;
+        this.push(obj, d);
+        break;
+      }
+      case 7: {
+        if (!pb) break;
+        const id = ram.r32(pb);
+        let found = 0;
+        if (id && ram.r32(flagsOf(id)) & 1) {
+          for (const l of [3, 4]) {
+            found ||= this.treeFind(this.lists[l], (o) => (ram.r32(o + ENTITY_ID) === id ? o : 0));
+          }
+        }
+        this.push(obj, found);
+        break;
+      }
+      case 8:
+        if (pb) {
+          const f = flagsOf(ram.r32(pb));
+          ram.w32(f, imm ? ram.r32(f) & ~2 : ram.r32(f) | 2);
+        }
+        break;
+      case 10:
+        if (pb && imm >= 0 && imm < 10) {
+          const f = flagsOf(ram.r32(pb));
+          const v = ram.r32(f);
+          const table: Record<number, number> = { 0: v & ~4, 1: v | 4, 2: v & ~8, 3: v | 8, 4: v & ~8, 5: v | 8, 8: v & ~1, 9: v | 1 };
+          if (imm in table) ram.w32(f, table[imm]);
+        }
+        break;
+      case 11:
+        if (imm >= 1 && imm <= 3) {
+          const v = pb ? ram.r32(flagsOf(ram.r32(pb))) : 0;
+          this.push(obj, pb ? (imm === 1 ? ((v >> 1) ^ 1) & 1 : v & (imm === 2 ? 4 : 8)) : 0);
+        }
+        break;
+      case 12:
+        if (imm === 2 && pb) this.link(obj, this.lists[(ram.r32(pb) >>> 8) & 7]);
+        else if (imm === 8) {
+          const p = this.vec(link + POS), q = this.vec(pb);
+          const dx = (p[0] - q[0]) >> 8, dz = (p[2] - q[2]) >> 8;
+          this.push(obj, this.atan2(p[1] - q[1], Math.floor(Math.sqrt(dx * dx + dz * dz)) << 8));
+        }
+        break;
+      case 13: {
+        // nearest object of the given categories that would take event *B (find_nearest_cb over list 4)
+        const event = pb ? ram.r32(pb) : 0xff;
+        const me = link;
+        let best = 0, bestDistance = 0x7fffffff;
+        this.treeFind(this.lists[4], (o) => {
+          if (o === me) return 0;
+          const entry = ram.r32(o + ENTRY);
+          const category = ram.r32(ram.r32(entry + ITEM0) + 4);
+          if (!((1 << ((category >> 8) & 0x1f)) & (((w >>> 15) & 0x1f) >>> 0))) return 0;
+          const d = this.distance(this.vec(o + POS), this.vec(me + POS));
+          if (d >= bestDistance) return 0;
+          if (event !== 0xff) {
+            const slot = ram.u16(ram.r32(entry + ITEM3) + 2 * (event >> 8));
+            if (slot === 0xff) return 0;
+            if (!(slot & 0x8000)) {
+              let mask = ram.r32(o + STATE_MASK);
+              const effect = ram.r32(o + EFFECT);
+              if (effect >= 2 && effect <= 4) mask |= 0x1002;
+              if (mask & ram.r32(ram.r32(entry + ITEM4) + 16 * slot)) return 0;
+            }
+          }
+          best = o;
+          bestDistance = d;
+          return 0;
+        });
+        this.push(obj, best);
+        break;
+      }
+      case 14: {
+        const p = this.vec(pb), b = this.box(link);
+        this.push(obj, Number(b[0] <= p[0] && b[1] <= p[1] && b[2] <= p[2] && p[0] < b[3] && p[1] < b[4] && p[2] < b[5]));
+        break;
+      }
+      case 15:
+        ram.w32(obj + RESULT, 0);
+        break;
+    }
+  }
+
+  /** transform_local_point: origin + Ry(r.z) Rx(r.x) Ry(r.y - r.z) (scale * point). */
+  private localPoint(point: number[], origin: number[], r: number[], scale: number[] | null): number[] {
+    const m = rotation(r, (a) => this.sin(a) / 4096, (a) => this.cos(a) / 4096);
+    const p = point.map((v, i) => Math.trunc(v / 16) * (scale ? scale[i] / 4096 : 1));
+    return [0, 1, 2].map((i) => origin[i] + 16 * Math.trunc(m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2]));
+  }
+
+  /** Opcode 0x85: vector operations on the object's vectors (a = bits 12-14, b = bits 15-17). */
+  private vectorOp(obj: number, w: number): void {
+    const ram = this.ram;
+    const va = obj + POS + 12 * ((w >>> 12) & 7);
+    const vb = obj + POS + 12 * ((w >>> 15) & 7);
+    const pb = this.src(obj, w & 0xfff);
+    switch ((w >>> 18) & 7) {
+      case 0:
+        if (pb && ram.r32(obj + ENTITY)) {
+          const p = this.vec(va);
+          this.pathEval(obj, ram.r32(pb), p);
+          this.setVec(va, p);
+          ram.w32(obj + FLOOR_Y, p[1]);
+        }
+        break;
+      case 1: // screen position: no screen-space objects here
+      case 7: // camera space
+        this.setVec(vb, [0, 0, 0]);
+        break;
+      case 2: {
+        const speed = ram.r32(pb);
+        const heading = ram.r32(obj + HEADING) & 0xfff;
+        ram.w32(va, Math.imul(this.sin(heading) >> 4, speed) >> 8);
+        const along = Math.imul(this.cos(heading) >> 4, speed) >> 8;
+        ram.w32(va + (ram.r32(obj + MODE) & 0x200200 ? 4 : 8), along);
+        ram.w32(obj + SPEED, speed);
+        break;
+      }
+      case 4:
+      case 5: {
+        const z = ram.r32(pb);
+        const y = this.pop(obj);
+        const x = this.pop(obj);
+        const four = ((w >>> 18) & 7) === 4;
+        const angles = this.vec(four ? obj + ROT : obj + TURN);
+        this.setVec(vb, this.localPoint([x, y, z], this.vec(va), angles, four ? this.vec(obj + SCALE) : null));
+        break;
+      }
+      case 6: {
+        const other = ram.r32(obj + VARS + ((w >>> 19) & 0x1c));
+        const record = ram.r32(other + ANIM);
+        const f = record ? this.modelFrame(record, ram.r32(other + ANIM_FRAME) >>> 8) : null;
+        const tgeo = f ? this.nsf.entries.get(new DataView(f.buffer, f.byteOffset).getUint32(4, true)) : undefined;
+        if (!f || !tgeo) break;
+        const dv = new DataView(f.buffer, f.byteOffset, f.byteLength);
+        const v = 0x38 + 6 * (ram.r32(pb) >>> 8);
+        if (v + 3 > f.length) break;
+        const local = [0, 1, 2].map((a) => (f[v + a] - 0x80 + dv.getInt32(8 + 4 * a, true)) * 0x400);
+        const h = new DataView(tgeo.items[0].buffer, tgeo.items[0].byteOffset);
+        const scale = this.vec(other + SCALE).map((s, a) => Math.imul(s, h.getInt32(4 + 4 * a, true)) >> 12);
+        this.setVec(va, this.localPoint(local, this.vec(other + POS), this.vec(other + ROT), scale));
+        break;
+      }
+    }
+  }
+
+  /** Opcode 0x8E: collision and floor queries. There is no world collision yet: nothing is hit and nothing moves. */
+  private collision(obj: number, w: number): void {
+    const B = w & 0xfff;
+    this.ref(obj, B);
+    const vb = obj + POS + 12 * ((w >>> 15) & 7);
+    const sub = (w >>> 18) & 7;
+    if (sub === 6) return;
+    const pos = this.vec(obj + POS);
+    this.ram.w32(obj + RESULT, 0);
+    if (B !== 0xbe0) {
+      const d = this.dst(obj, B);
+      const out = sub === 0 ? this.vec(obj + POS + 12 * ((w >>> 12) & 7)) : [0, 0, 0];
+      this.setVec(d, out);
+    }
+    this.setVec(vb, sub === 0 ? this.vec(obj + POS + 12 * ((w >>> 12) & 7)) : pos);
+  }
+
+  // ------------------------------------------------------------------------------------------- physics, paths
+
+  /** gool_object_physics, without the player's controller block, touch tests and world collision. */
+  private physics(obj: number): void {
+    const ram = this.ram;
+    const mode = ram.r32(obj + MODE);
+    let flags = ram.r32(obj + FLAGS);
+    if (flags & 1 && ram.r32(obj + LAST_EVENT) !== 0x1200) flags &= ~0x2000;
+    ram.w32(obj + FLAGS, flags & 0xffcaa07e);
+    if (mode & 1) ram.w32(obj + ROT + 4, this.turn(ram.r32(obj + ROT + 4), ram.r32(obj + HEADING), ram.r32(obj + TURN), obj));
+    if (mode & 0x80000) {
+      ram.w32(obj + ROT + 4, this.turnAlt(ram.r32(obj + ROT + 4), ram.r32(obj + HEADING), ram.r32(obj + TURN), obj));
+    }
+    if (mode & 0x2000) ram.w32(obj + ROT, this.turn(ram.r32(obj + ROT), ram.r32(obj + ROTX_TARGET), ram.r32(obj + TURN_X), 0));
+    if (ram.r32(ram.r32(ram.r32(obj + ENTRY) + ITEM0)) !== 5) ram.w32(obj + COLLIDER, 0);
+    if (mode & 0x40) {
+      const before = this.vec(obj + POS);
+      const step = this.vec(obj + VEL).map((v) => this.perFrame(v));
+      if (mode & 8) {
+        // move_with_collision: no collision data yet, so walk on the level and keep the height
+        ram.w32(obj + POS, before[0] + step[0]);
+        ram.w32(obj + POS + 8, before[2] + step[2]);
+        ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) | 1);
+      } else this.setVec(obj + POS, before.map((v, i) => v + step[i]));
+      if (mode & 0x8000) {
+        const p = [0, 0, 0];
+        this.pathEval(obj, 0, p);
+        ram.w32(obj + FLOOR_Y, p[1]);
+        if (ram.r32(obj + FLAGS) & 0x200) this.setVec(obj + POS, before);
+      }
+      if (mode & 0x1000) {
+        const cap = ram.r32(obj + ROTX_TARGET);
+        this.setVec(obj + VEL, this.vec(obj + VEL).map((v) => (v >= cap ? cap : v < -cap ? -cap : v)));
+      }
+      if (mode & 0x4000 && ram.r32(obj + POS + 4) <= ram.r32(obj + FLOOR_Y)) {
+        ram.w32(obj + POS + 4, ram.r32(obj + FLOOR_Y));
+        ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) | 1);
+        ram.w32(obj + FRAME_LANDED, this.frameCount);
+        if (ram.r32(obj + VEL + 4) < 0) {
+          ram.w32(obj + LANDING_VEL, ram.r32(obj + VEL + 4));
+          ram.w32(obj + VEL + 4, 0);
+        }
+      }
+    }
+    if (mode & 0x20 && !(mode & 8)) {
+      const vy = ram.r32(obj + VEL + 4) - Math.min(this.dt, 0x66) * 4000;
+      ram.w32(obj + VEL + 4, Math.max(vy, -0x2ee000));
+    }
+  }
+
+  /**
+   * entity_path_eval: point at `progress` (x.8 fixed point) along the object's entity path, into out. With mode 0x8000
+   * the point is the projection of the object onto the path instead, and the distance from it goes to vec5.y.
+   */
+  private pathEval(obj: number, progress: number, out: number[]): number {
+    const ram = this.ram;
+    const entity = ram.r32(obj + ENTITY);
+    if (!obj || !entity) return -0xe;
+    const zone = ram.r32(entity);
+    const shift = ram.r32(zone + 8) === 7 ? 2 : 0;
+    const box = ram.r32(zone + ITEM1);
+    const origin = [ram.r32(box), ram.r32(box + 4), ram.r32(box + 8)];
+    const count = ram.u16(entity + 10);
+    let index = Math.abs(progress) >> 8;
+    let frac = progress & 0xff;
+    if (index === count - 1 && index !== 0) {
+      frac += 0x100;
+      index = count - 2;
+    }
+    const point = (i: number) => [0, 1, 2].map((a) => ((ram.s16(entity + 0x14 + 6 * i + 2 * a) << shift) + origin[a]) * 256);
+    const p0 = point(index);
+    for (let a = 0; a < 3; a++) out[a] = p0[a];
+    if (count === 1) return 1;
+    const p1 = point(index + 1);
+    const d = p1.map((v, a) => v - p0[a]);
+    const mode = ram.r32(obj + MODE);
+    if (mode & 0x8000) {
+      const ex = d[0] >> 8, ez = d[2] >> 8;
+      const len = Math.floor(Math.sqrt(ex * ex + ez * ez));
+      if (!len) return -0xe;
+      const pos = this.vec(obj + POS);
+      const dot = Math.imul((pos[0] - p0[0]) >> 4, d[0] >> 4) + Math.imul((pos[2] - p0[2]) >> 4, d[2] >> 4);
+      const along = Math.trunc(dot / len);
+      frac = Math.trunc(along / len);
+      if (frac > 0xff && progress >> 8 < count - 1) return this.pathEval(obj, (index + 1) * 0x100, out);
+      const fx = Math.trunc(Math.imul(along >> 4, d[0] >> 4) / len) + p0[0];
+      const fz = Math.trunc(Math.imul(along >> 4, d[2] >> 4) / len) + p0[2];
+      const ax = Math.abs(fx - pos[0]), az = Math.abs(fz - pos[2]);
+      let off = az < ax ? ax + Math.trunc(az / 2) : az + Math.trunc(ax / 2);
+      if (ram.r32(obj + PATH_MAX) < off || (frac < 0 && index === 0) || frac > 0xff) {
+        ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) | 0x200);
+      }
+      const side = Math.imul(d[2], pos[0] >> 8) - Math.imul(d[0], pos[2] >> 8) - Math.imul(p0[0] >> 8, p1[2]) +
+        Math.imul(p0[2] >> 8, p1[0]);
+      if (side < 0) off = -off;
+      ram.w32(obj + VEC5 + 4, off);
+    }
+    const before = ram.r32(obj + FLAGS);
+    let now = ram.r32(obj + PATH_POS) < 0 || count - 1 <= progress >> 8 ? before | 4 : before & ~4;
+    now = (now & 4) === (before & 4) || now & 0x10 ? now & ~0x10 : now | 0x10;
+    ram.w32(obj + FLAGS, now);
+    const flat = (x: number, z: number) => {
+      const ax = Math.abs(x), az = Math.abs(z);
+      return az < ax ? ax + Math.trunc(az / 2) : az + Math.trunc(ax / 2);
+    };
+    if (mode & 4) {
+      const back = mode & 2 && ram.r32(obj + FLAGS) & 4;
+      const heading = this.atan2(back ? -d[0] : d[0], back ? -d[2] : d[2]);
+      ram.w32(obj + HEADING, heading);
+      if (mode & 0x800) {
+        ram.w32(obj + ROT + 8, heading); // the decompiler lost this call's arguments; the heading is the likely pair
+        ram.w32(obj + ROTX_TARGET, -this.atan2(d[1], flat(d[0], d[2])));
+      }
+    } else if (mode & 0x800) {
+      ram.w32(obj + ROTX_TARGET, this.atan2(d[1], flat(d[0], d[2])));
+      ram.w32(obj + ROT + 8, this.atan2(-d[0], -d[2]));
+    }
+    for (let a = 0; a < 3; a++) out[a] = p0[a] + (Math.imul(d[a], frac) >> 8);
+    return count;
+  }
+}
+
+/** Rotation matrix the game uses for objects (model_setup_transform, transform_local_point). Rows of 3. */
+export function rotation(r: number[], sin: (a: number) => number, cos: (a: number) => number): number[][] {
+  const a = r[2], b = r[0], c = r[1] - r[2];
+  const [sa, ca, sb, cb, sc, cc] = [sin(a), cos(a), sin(b), cos(b), sin(c), cos(c)];
+  // columns: images of the local x, y and z axes
+  const x = [ca * cc - cb * sa * sc, sb * sc, -(sa * cc + cb * ca * sc)];
+  const y = [sa * sb, cb, ca * sb];
+  const z = [ca * sc + cb * sa * cc, -sb * cc, cb * ca * cc - sa * sc];
+  return [0, 1, 2].map((i) => [x[i], y[i], z[i]]);
+}
+
+/** Trig tables computed here when SCUS_949.00 is not available. */
+export function computedTrig(): Trig {
+  const sin = Int16Array.from({ length: 1025 }, (_, i) => Math.round(4096 * Math.sin((i / 4096) * 2 * Math.PI)));
+  const atan = Int16Array.from({ length: 1025 }, (_, i) => Math.round((Math.atan(i / 1024) / (2 * Math.PI)) * 4096));
+  return { sin, atan };
+}
+
+export { BASE };

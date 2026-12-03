@@ -10,7 +10,13 @@ export interface ExeTables {
   flicker: number[];
   /** Lightning strengths, one list per kind of flash. */
   lightning: number[][];
+  /** Quarter-wave sine (1025 entries, 4096 = 1.0) and arctangent (1025 entries, 4096 = a full turn). */
+  sin: Int16Array;
+  atan: Int16Array;
 }
+
+const table = (dv: DataView, address: number) =>
+  Int16Array.from({ length: 1025 }, (_, i) => dv.getInt16(address - BASE + 2 * i, true));
 
 export function readExe(exe: Uint8Array): ExeTables {
   const dv = view(exe);
@@ -24,5 +30,7 @@ export function readExe(exe: Uint8Array): ExeTables {
     uvTemplates: exe.subarray(templates, templates + 0x2000),
     flicker: list(0x80052d74),
     lightning: Array.from({ length: 6 }, (_, i) => list(dv.getUint32(0x80053054 - BASE + 4 * i, true))),
+    sin: table(dv, 0x8005306c),
+    atan: table(dv, 0x80054d1c),
   };
 }
