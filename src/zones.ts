@@ -1,4 +1,4 @@
-// Zones (ZDAT, entry type 7). Only what the viewer needs so far: the world list and the camera paths.
+// Zones (ZDAT, entry type 7). Only what the viewer needs so far: worlds, camera paths and visual settings.
 import { view } from "./nsf.ts";
 
 export interface CameraPoint {
@@ -11,7 +11,14 @@ export interface Zone {
   worlds: number[];
   paths: CameraPoint[][];
   /** Background colour (r, g, b, 0-255) where nothing is drawn. */
-  skyColor: [number, number, number];
+  skyColor: number[];
+  /** Colour the fog and the dark levels fade to. */
+  fogColor: number[];
+  /** Picks the world renderer: 0x400 dark, 0x210 lit + fog, 0x10 fog, 0x100 wobble, 0x200 lit. */
+  flags: number;
+  /** Distance setting in world units, and how quickly the fog thickens (left shift). */
+  far: number;
+  fogShift: number;
 }
 
 export function decodeZone(items: Uint8Array[]): Zone {
@@ -32,5 +39,13 @@ export function decodeZone(items: Uint8Array[]): Zone {
     });
   });
   const worlds = Array.from({ length: h.getUint32(0, true) }, (_, i) => h.getUint32(4 + 0x40 * i, true));
-  return { worlds, paths, skyColor: [h.getUint8(0x310), h.getUint8(0x311), h.getUint8(0x312)] };
+  return {
+    worlds,
+    paths,
+    skyColor: [0x310, 0x311, 0x312].map((o) => h.getUint8(o)),
+    fogColor: [0x314, 0x315, 0x316].map((o) => h.getUint8(o)),
+    flags: h.getUint32(0x2fc, true),
+    far: h.getInt32(0x2e8, true) >> 8,
+    fogShift: h.getInt32(0x2ec, true),
+  };
 }

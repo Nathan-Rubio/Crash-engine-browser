@@ -1,10 +1,12 @@
 import { LEVEL_NAMES } from "./levels.ts";
-import { buildMesh, uvTemplates } from "./mesh.ts";
+import { Atmosphere } from "./atmosphere.ts";
+import { readExe, type ExeTables } from "./exe.ts";
+import { buildMesh, STRIDE } from "./mesh.ts";
 import { entryCount, loadingBanner, startZone } from "./nsd.ts";
 import { entryName, loadNsf, TYPES, type Nsf } from "./nsf.ts";
 import { pagePreview } from "./texture.ts";
 import { Viewer } from "./viewer.ts";
-import { decodeWgeo } from "./wgeo.ts";
+import { decodeWgeo, type World } from "./wgeo.ts";
 import { decodeZone, type CameraPoint } from "./zones.ts";
 
 interface LevelFiles {
@@ -20,8 +22,8 @@ const detail = $("detail");
 let request = 0;
 let viewer: Viewer | null = null;
 let start: CameraPoint | null = null;
-/** UV templates from SCUS_949.00. Without them the world is drawn with vertex colours only. */
-let templates: Uint8Array | null = null;
+/** Tables from SCUS_949.00. Without them the world is drawn with vertex colours only. */
+let exeTables: ExeTables | null = null;
 
 const hex = (n: number) => n.toString(16).toUpperCase().padStart(2, "0");
 const bytes = async (f: File) => new Uint8Array(await f.arrayBuffer());
@@ -48,26 +50,34 @@ function drawImage(image: ImageData): HTMLCanvasElement {
 }
 
 /** Builds the 3D view of a level and returns a line about it for the status bar. */
-function showWorld(nsf: Nsf, nsd: Uint8Array): string {
+function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
   const all = [...nsf.entries.values()];
   const worlds = new Map(all.filter((e) => e.type === 3).map((e) => [e.eid, decodeWgeo(e.items)]));
   const zones = new Map(all.filter((e) => e.type === 7).map((e) => [e.eid, decodeZone(e.items)]));
   const firstZone = zones.get(startZone(nsd) ?? -1) ?? zones.values().next().value;
-  const skyList = firstZone?.worlds.flatMap((eid) => worlds.get(eid) ?? []).filter((w) => w.sky) ?? [];
 
   const layers = new Map([...nsf.textures.keys()].map((eid, i) => [eid, i]));
-  const solid = buildMesh([...worlds.values()].filter((w) => !w.sky), layers, templates);
-  const sky = buildMesh(skyList, layers, templates);
+  const build = (list: World[]) => buildMesh(list, layers, exeTables !== null);
+  const world = build([...worlds.values()].filter((w) => !w.sky));
+  const skies = new Map([...worlds].filter(([, w]) => w.sky).map(([eid, w]) => [eid, build([w])]));
   viewer ??= new Viewer($<HTMLCanvasElement>("view"));
-  viewer.load(solid, sky, [...nsf.textures.values()]);
-  viewer.background = firstZone?.skyColor ?? [0, 0, 0];
+  viewer.load({
+    id,
+    world,
+    skies,
+    zones: [...zones.values()],
+    pages: [...nsf.textures.values()],
+    uvTemplates: exeTables?.uvTemplates ?? null,
+    atmosphere: new Atmosphere(id, exeTables),
+  });
   start = firstZone?.paths.find((p) => p.length)?.[0] ?? null;
   if (start) viewer.moveTo(start);
 
-  const polys = (solid.data.byteLength + sky.data.byteLength) / 84;
-  const problems = solid.problems + sky.problems;
+  const meshes = [world, ...skies.values()];
+  const polys = meshes.reduce((n, m) => n + m.data.byteLength, 0) / (3 * STRIDE);
+  const problems = meshes.reduce((n, m) => n + m.problems, 0);
   return `${polys} polygons` + (problems ? `, ${problems} with problems` : "") +
-    (templates ? "" : ", no textures (SCUS_949.00 not in the selection)");
+    (exeTables ? "" : ", no textures (SCUS_949.00 not in the selection)");
 }
 
 async function showLevel(level: LevelFiles): Promise<void> {
@@ -116,7 +126,7 @@ async function showLevel(level: LevelFiles): Promise<void> {
       detail.append(name, drawImage(pagePreview(page)));
     }
 
-    const world = showWorld(nsf, nsd);
+    const world = showWorld(level.id, nsf, nsd);
     const chunks = [...nsf.chunkTypes.values()].reduce((a, b) => a + b, 0);
     status.textContent =
       `${title}: ${chunks} chunks, ${nsf.entries.size + nsf.textures.size} entries read, ${entryCount(nsd)} listed in the NSD, ${ms.toFixed(0)} ms; ${world}`;
@@ -128,9 +138,9 @@ async function showLevel(level: LevelFiles): Promise<void> {
 async function showFiles(files: File[]): Promise<void> {
   const mine = ++request;
   const exe = files.find((f) => f.name.toUpperCase() === "SCUS_949.00");
-  const table = exe ? uvTemplates(await bytes(exe)) : null;
+  const table = exe ? readExe(await bytes(exe)) : null;
   if (mine !== request) return;
-  templates = table;
+  exeTables = table;
   const levels = findLevels(files);
   detail.replaceChildren();
   levelList.replaceChildren(
@@ -167,6 +177,9 @@ $("tab3d").addEventListener("click", () => showTab("tab3d"));
 $("tabEntries").addEventListener("click", () => showTab("tabEntries"));
 $("textured").addEventListener("change", (e) => {
   if (viewer) viewer.textured = (e.target as HTMLInputElement).checked;
+});
+$("effects").addEventListener("change", (e) => {
+  if (viewer) viewer.effects = (e.target as HTMLInputElement).checked;
 });
 $("reset").addEventListener("click", () => {
   if (viewer && start) viewer.moveTo(start);

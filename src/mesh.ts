@@ -1,70 +1,71 @@
-// Turns WGEO entries into one GPU vertex buffer, with every texture lookup resolved per polygon.
+// Turns WGEO entries into one GPU vertex buffer. The vertex shader looks up the texture info word, so that
+// animated materials only need the game timer.
 import type { World } from "./wgeo.ts";
 
-/** Bytes per vertex: f32 x3 position, u8 x4 colour, s16 x2 UV, u16 x4 texture (see TEXTURE fields below). */
-export const STRIDE = 28;
+/** Bytes per vertex: f32 x3 position, u8 x4 colour, u32 material index, u32 bits (see below). */
+export const STRIDE = 24;
 
-/** Semi-transparency groups, in PS1 order: 0 = half and half, 1 = add, 2 = subtract, 3 = opaque. */
 export interface Mesh {
   data: ArrayBuffer;
-  /** [first vertex, vertex count] for each group. */
+  /** [first vertex, vertex count] per semi-transparency group: 0 = half and half, 1 = add, 2 = subtract, 3 = opaque. */
   groups: [number, number][];
-  /** Polygons whose vertex, material, texture page or UV template could not be found. */
+  /** Material words of every world in the mesh, one after the other. */
+  materials: Uint32Array;
+  /** Polygons whose vertex, material or texture page could not be found. */
   problems: number;
 }
 
-const EXE_BASE = 0x8000f800;
-const UV_TABLE = 0x80051774 - EXE_BASE;
-
-/** g_uvTemplates from the game executable: 8 bytes per template = four (u, v) corners. */
-export function uvTemplates(exe: Uint8Array): Uint8Array {
-  if (exe.length < UV_TABLE + 0x2000) throw new Error("the executable is too short");
-  return exe.subarray(UV_TABLE, UV_TABLE + 0x2000);
-}
-
-export function buildMesh(worlds: World[], layers: Map<number, number>, templates: Uint8Array | null): Mesh {
-  const buckets: { world: World; poly: number }[][] = [[], [], [], []];
+export function buildMesh(worlds: World[], layers: Map<number, number>, withTextures: boolean): Mesh {
+  const buckets: { world: World; poly: number; base: number }[][] = [[], [], [], []];
+  const materials = new Uint32Array(worlds.reduce((n, w) => n + w.materials.length, 0));
   let problems = 0;
+  let base = 0;
   for (const world of worlds) {
+    materials.set(world.materials, base);
     const vertCount = world.positions.length / 3;
     world.polys.forEach((p, poly) => {
-      if (Math.max(...p.verts) >= vertCount || p.material >= world.materials.length) problems++;
-      else buckets[(world.materials[p.material] >>> 29) & 3].push({ world, poly });
+      const w0 = world.materials[p.material];
+      const lastWord = p.material + (w0 >>> 31 ? 1 + p.frameMask : 0);
+      if (Math.max(...p.verts) >= vertCount || lastWord >= world.materials.length) problems++;
+      // the game draws untextured polygons as opaque, whatever their blend bits say
+      else buckets[w0 >>> 31 ? (w0 >>> 29) & 3 : 3].push({ world, poly, base });
     });
+    base += world.materials.length;
   }
 
-  const total = buckets.reduce((n, b) => n + b.length * 3, 0);
-  const data = new ArrayBuffer(total * STRIDE);
+  const data = new ArrayBuffer(buckets.reduce((n, b) => n + b.length * 3, 0) * STRIDE);
   const out = new DataView(data);
   const groups: [number, number][] = [];
   let v = 0;
   for (const bucket of buckets) {
     groups.push([v, bucket.length * 3]);
-    for (const { world, poly } of bucket) {
+    for (const { world, poly, base: first } of bucket) {
       const p = world.polys[poly];
       const w0 = world.materials[p.material];
-      const ti = world.materials[p.material + 1] ?? 0;
-      const mode = (ti >>> 20) & 3;
       const layer = layers.get(world.texturePages[p.page]);
-      const template = (ti >>> 22) * 8;
-      const wantsTexture = w0 >>> 31 === 1 && templates !== null;
-      const textured = wantsTexture && layer !== undefined && template + 8 <= templates.length;
-      if (wantsTexture && !textured) problems++;
+      const wantsTexture = withTextures && w0 >>> 31 === 1;
+      if (wantsTexture && layer === undefined) problems++;
       p.verts.forEach((k, corner) => {
         const o = v++ * STRIDE;
-        for (let a = 0; a < 3; a++) {
-          out.setFloat32(o + 4 * a, world.positions[3 * k + a] + (world.sky ? 0 : world.origin[a]), true);
+        const [x, y, z] = world.positions.subarray(3 * k, 3 * k + 3);
+        const origin = world.sky ? [0, 0, 0] : world.origin;
+        [x, y, z].forEach((value, a) => {
+          out.setFloat32(o + 4 * a, value + origin[a], true);
           out.setUint8(o + 12 + a, world.colors[3 * k + a]);
-        }
-        if (!textured) return; // TEXTURE.x stays 0 = no texture
-        out.setInt16(o + 16, templates[template + 2 * corner] + ((((ti >>> 13) & 0x1f) << 3) >> mode), true);
-        out.setInt16(o + 18, templates[template + 2 * corner + 1] + (ti & 0x1f) * 4, true);
-        out.setUint16(o + 20, layer + 1, true);
-        out.setUint16(o + 22, mode | (((ti >>> 18) & 3) << 2), true); // colour mode, page column
-        out.setUint16(o + 24, ((w0 >>> 24) & 0xf) * 16, true); // palette x, in halfwords
-        out.setUint16(o + 26, (ti >>> 6) & 0x7f, true); // palette row
+        });
+        out.setUint32(o + 16, first + p.material + 1, true);
+        const bits =
+          (wantsTexture && layer !== undefined ? layer + 1 : 0) | // 0-7: texture page + 1, 0 = untextured
+          (((w0 >>> 24) & 15) << 8) | // 8-11: palette x / 16
+          (p.phase << 12) | // 12-16
+          (p.frameMask << 17) | // 17-21
+          (p.speed << 22) | // 22-24
+          (corner << 25) | // 25-26
+          (world.marked[k] << 27) | // 27
+          ((((x >> 3) + (y >> 3)) & 15) << 28); // 28-31: wobble table index
+        out.setUint32(o + 20, bits >>> 0, true);
       });
     }
   }
-  return { data, groups, problems };
+  return { data, groups, materials, problems };
 }

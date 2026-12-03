@@ -9,6 +9,8 @@ export interface World {
   positions: Int16Array;
   /** r, g, b per vertex. */
   colors: Uint8Array;
+  /** 1 = the light and water effects apply to this vertex. */
+  marked: Uint8Array;
   polys: WorldPoly[];
   texturePages: number[];
   /** Pairs: [RGB + flags, texture info]. */
@@ -21,6 +23,10 @@ export interface WorldPoly {
   material: number;
   /** Index into `texturePages`. */
   page: number;
+  /** Texture animation: frame = ((timer >> speed) + phase) & frameMask. Mask 0 = not animated. */
+  phase: number;
+  frameMask: number;
+  speed: number;
 }
 
 export function decodeWgeo(items: Uint8Array[]): World {
@@ -30,11 +36,13 @@ export function decodeWgeo(items: Uint8Array[]): World {
 
   const positions = new Int16Array(vertCount * 3); // storing into Int16Array also sign-extends
   const colors = new Uint8Array(vertCount * 3);
+  const marked = new Uint8Array(vertCount);
   const vv = view(items[2]);
   for (let i = 0; i < vertCount; i++) {
     const w0 = vv.getUint32(i * 8, true);
     const w1 = vv.getUint32(i * 8 + 4, true);
     colors.set([w0 & 0xff, (w0 >>> 8) & 0xff, (w0 >>> 16) & 0xff], i * 3);
+    marked[i] = w1 & 1;
     positions[i * 3] = w1 & 0xfff8;
     positions[i * 3 + 1] = (w1 >>> 16) & 0xfff8;
     positions[i * 3 + 2] = ((w0 >>> 24) << 3) | (((w1 >>> 1) & 3) << 11) | (((w1 >>> 16) & 7) << 13);
@@ -45,7 +53,14 @@ export function decodeWgeo(items: Uint8Array[]): World {
   for (let i = 0; i < polyCount; i++) {
     const w0 = pv.getUint32(i * 8, true);
     const w1 = pv.getUint32(i * 8 + 4, true);
-    polys.push({ verts: [w1 >>> 20, (w1 >>> 8) & 0xfff, w0 >>> 20], material: (w0 >>> 8) & 0xfff, page: (w0 >>> 5) & 7 });
+    polys.push({
+      verts: [w1 >>> 20, (w1 >>> 8) & 0xfff, w0 >>> 20],
+      material: (w0 >>> 8) & 0xfff,
+      page: (w0 >>> 5) & 7,
+      phase: w0 & 31,
+      frameMask: w1 & 0x1e ? (w1 & 0x1e) | 1 : 0,
+      speed: (w1 >>> 5) & 7,
+    });
   }
 
   return {
@@ -53,6 +68,7 @@ export function decodeWgeo(items: Uint8Array[]): World {
     sky: flags === 1,
     positions,
     colors,
+    marked,
     polys,
     texturePages: Array.from({ length: pageCount }, (_, i) => u32(0x20 + 4 * i)),
     materials: Uint32Array.from({ length: matCount }, (_, i) => u32(0x40 + 4 * i)),

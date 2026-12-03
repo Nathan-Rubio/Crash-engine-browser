@@ -20,8 +20,10 @@ Open the address it prints, choose your `extracted` folder and pick a level.
 | `src/nsd.ts` | NSD header: entry count, loading banner |
 | `src/wgeo.ts` | world geometry |
 | `src/zones.ts` | zones: world list, camera paths, sky colour |
-| `src/mesh.ts` | world geometry to GPU vertices, texture lookups resolved per polygon |
-| `src/viewer.ts` | WebGL2 drawing (palettes and blending done like the PS1) and the fly camera |
+| `src/exe.ts` | tables read from SCUS_949.00 (UV templates, light flicker) |
+| `src/atmosphere.ts` | per-level light animation |
+| `src/mesh.ts` | world geometry to GPU vertices |
+| `src/viewer.ts` | WebGL2 drawing (palettes, blending, texture animation, fog and light done like the PS1) and the fly camera |
 | `src/texture.ts` | texture pages: raw preview |
 | `src/levels.ts` | level ID to name table |
 | `src/main.ts` | the page: folder picker, level list, level summary |
@@ -29,4 +31,4 @@ Open the address it prints, choose your `extracted` folder and pick a level.
 
 ## Next
 
-Animated textures, fog and other world effects, zone outlines and camera paths, then objects and sprites.
+Objects and sprites. Also zone outlines and camera paths.

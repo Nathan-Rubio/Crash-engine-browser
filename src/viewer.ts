@@ -1,21 +1,69 @@
 // WebGL2 view of a level's world geometry with a free-fly camera.
+import type { Atmosphere, Light } from "./atmosphere.ts";
 import { STRIDE, type Mesh } from "./mesh.ts";
-import type { CameraPoint } from "./zones.ts";
+import type { CameraPoint, Zone } from "./zones.ts";
+
+const FRAME = 1 / 30; // the game runs its logic 30 times per second
+const WOBBLE_SIZE = 127;
+const WOBBLE_STEP = 10;
 
 const VERTEX = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp usampler2D;
 layout(location = 0) in vec3 aPosition;
 layout(location = 1) in vec3 aColor;
-layout(location = 2) in vec2 aUv;
-layout(location = 3) in uvec4 aTexture;
+layout(location = 2) in uint aMaterial;
+layout(location = 3) in uint aBits; // packed in mesh.ts
 uniform mat4 uMatrix;
+uniform usampler2D uMaterials; // material words, 1024 per row
+uniform usampler2D uTemplates; // UV templates: x = corner, y = template
+uniform int uTimer;            // game frames (30 per second)
+uniform int uEffect;           // zone renderer: 0x400, 0x210, 0x10, 0x100, 0x200 or 0
+uniform vec4 uPlain;           // colour and amount for ordinary vertices
+uniform vec4 uMarked;          // the same for marked vertices
+uniform vec2 uFog;             // start depth, strength per unit of depth
+uniform vec3 uFogColor;
+uniform vec3 uLight;           // dark levels: light position
+uniform float uWobble[16];
 out vec3 vColor;
 out vec2 vUv;
 flat out uvec4 vTexture;
+
+uint bits(int from, int count) { return (aBits >> from) & ((1u << count) - 1u); }
+
 void main() {
-  gl_Position = uMatrix * vec4(aPosition, 1.0);
-  vColor = aColor;
-  vUv = aUv;
-  vTexture = aTexture;
+  bool marked = bits(27, 1) != 0u;
+  vec3 position = aPosition;
+  if (uEffect == 0x100 && marked) position.y += uWobble[bits(28, 4)];
+  gl_Position = uMatrix * vec4(position, 1.0);
+
+  vec3 color = aColor;
+  if (uEffect == 0x400) {
+    vec3 d = abs(position - uLight);
+    float distance = d.x + d.y + d.z;
+    float amount = distance * (2.0 - 1.0 / 1024.0) + (marked ? -14000.0 : -8000.0);
+    color = mix(color, uFogColor, clamp(amount, 0.0, 4095.0) / 4096.0);
+  }
+  if ((uEffect & 0x200) != 0) {
+    vec4 light = marked ? uMarked : uPlain;
+    color = clamp(mix(color, light.rgb, light.a), 0.0, 1.0);
+  }
+  if ((uEffect & 0x10) != 0 && gl_Position.w > uFog.x) {
+    float amount = min((gl_Position.w - uFog.x) * uFog.y, 7.99); // may overshoot, like the hardware
+    color = clamp(mix(color, uFogColor, amount), 0.0, 1.0);
+  }
+  vColor = color;
+
+  // texture info word of the current animation frame, then everything the fragment shader needs from it
+  uint frame = (uint(uTimer >> int(bits(22, 3))) + bits(12, 5)) & bits(17, 5);
+  int index = int(aMaterial + frame);
+  uint info = texelFetch(uMaterials, ivec2(index & 1023, index >> 10), 0).r;
+  uint mode = (info >> 20) & 3u;
+  uvec2 corner = texelFetch(uTemplates, ivec2(int(bits(25, 2)), int(info >> 22)), 0).rg;
+  vUv = vec2(corner) + vec2(float((((info >> 13) & 31u) << 3) >> mode), float((info & 31u) * 4u));
+  // page + 1 (0 = untextured), colour mode | page column << 2, palette x in halfwords, palette row
+  vTexture = uvec4(bits(0, 8), mode | (((info >> 18) & 3u) << 2), bits(8, 4) * 16u, (info >> 6) & 127u);
 }`;
 
 // Pages are raw 64 KB chunks, 512 bytes x 128 rows. Like the PS1 GPU: find the texel, then its palette entry.
@@ -63,11 +111,23 @@ interface GpuMesh {
   vao: WebGLVertexArrayObject;
   buffer: WebGLBuffer;
   groups: Mesh["groups"];
+  materials: WebGLTexture;
+}
+
+export interface Level {
+  id: number;
+  world: Mesh;
+  /** Sky domes by WGEO EID; the current zone says which ones to draw. */
+  skies: Map<number, Mesh>;
+  zones: Zone[];
+  pages: Uint8Array[];
+  uvTemplates: Uint8Array | null;
+  atmosphere: Atmosphere;
 }
 
 export class Viewer {
   textured = true;
-  background = [0, 0, 0];
+  effects = true;
   readonly position = [0, 0, 0];
   yaw = 0;
   pitch = 0;
@@ -78,8 +138,13 @@ export class Viewer {
   private readonly program: WebGLProgram;
   private readonly uniforms: Record<string, WebGLUniformLocation | null> = {};
   private pages: WebGLTexture | null = null;
+  private templates: WebGLTexture | null = null;
+  private level: Level | null = null;
   private world: GpuMesh | null = null;
-  private sky: GpuMesh | null = null;
+  private skies = new Map<number, GpuMesh>();
+  private timer = 0;
+  private pending = 0; // seconds not yet turned into game frames
+  private readonly wobble = Array.from({ length: 16 }, (_, i) => 16 * i - WOBBLE_SIZE);
   private readonly keys = new Set<string>();
   private lastTime = 0;
 
@@ -99,32 +164,69 @@ export class Viewer {
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? "link");
     this.program = program;
-    for (const name of ["uMatrix", "uTextured", "uGroup", "uBlended"]) {
+    for (const name of [
+      "uMatrix", "uTextured", "uGroup", "uBlended", "uPages", "uMaterials", "uTemplates", "uTimer", "uEffect", "uPlain",
+      "uMarked", "uFog", "uFogColor", "uLight", "uWobble",
+    ]) {
       this.uniforms[name] = gl.getUniformLocation(program, name);
     }
     this.addControls();
     requestAnimationFrame(this.frame);
   }
 
-  load(world: Mesh, sky: Mesh, pages: Uint8Array[]): void {
+  load(level: Level): void {
     const gl = this.gl;
-    for (const old of [this.world, this.sky]) {
-      if (old) {
-        gl.deleteVertexArray(old.vao);
-        gl.deleteBuffer(old.buffer);
-      }
+    for (const old of [this.world, ...this.skies.values()]) {
+      if (!old) continue;
+      gl.deleteVertexArray(old.vao);
+      gl.deleteBuffer(old.buffer);
+      gl.deleteTexture(old.materials);
     }
     gl.deleteTexture(this.pages);
-    this.world = this.upload(world);
-    this.sky = this.upload(sky);
-    this.pages = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.pages);
-    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8UI, 512, 128, Math.max(1, pages.length));
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    pages.forEach((page, i) => {
+    gl.deleteTexture(this.templates);
+    this.level = level;
+    this.world = this.upload(level.world);
+    this.skies = new Map([...level.skies].map(([eid, mesh]) => [eid, this.upload(mesh)]));
+    this.pages = this.texture(gl.TEXTURE_2D_ARRAY);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8UI, 512, 128, Math.max(1, level.pages.length));
+    level.pages.forEach((page, i) => {
       gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, 512, 128, 1, gl.RED_INTEGER, gl.UNSIGNED_BYTE, page);
     });
+    this.templates = this.texture(gl.TEXTURE_2D);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RG8UI, 4, 1024);
+    if (level.uvTemplates) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 4, 1024, gl.RG_INTEGER, gl.UNSIGNED_BYTE, level.uvTemplates);
+    }
+  }
+
+  private texture(target: number): WebGLTexture {
+    const gl = this.gl;
+    const texture = gl.createTexture()!;
+    gl.bindTexture(target, texture);
+    gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    return texture;
+  }
+
+  /** The game's current zone; while flying freely, the one with the nearest camera path point. */
+  private zone(): Zone | null {
+    let best: Zone | null = null;
+    let bestDistance = Infinity;
+    for (const zone of this.level?.zones ?? []) {
+      for (const path of zone.paths) {
+        for (const { position } of path) {
+          const distance = Math.hypot(...position.map((v, i) => v - this.position[i]));
+          if (distance < bestDistance) [best, bestDistance] = [zone, distance];
+        }
+      }
+    }
+    return best;
+  }
+
+  private tick(): void {
+    this.timer++;
+    this.level?.atmosphere.tick();
+    this.wobble.forEach((v, i) => (this.wobble[i] = v + WOBBLE_STEP > WOBBLE_SIZE ? 1 - WOBBLE_SIZE : v + WOBBLE_STEP));
   }
 
   moveTo(point: CameraPoint): void {
@@ -143,10 +245,15 @@ export class Viewer {
     for (let i = 0; i < 4; i++) gl.enableVertexAttribArray(i);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, STRIDE, 0);
     gl.vertexAttribPointer(1, 3, gl.UNSIGNED_BYTE, true, STRIDE, 12);
-    gl.vertexAttribPointer(2, 2, gl.SHORT, false, STRIDE, 16);
-    gl.vertexAttribIPointer(3, 4, gl.UNSIGNED_SHORT, STRIDE, 20);
+    gl.vertexAttribIPointer(2, 1, gl.UNSIGNED_INT, STRIDE, 16);
+    gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_INT, STRIDE, 20);
     gl.bindVertexArray(null);
-    return { vao, buffer, groups: mesh.groups };
+    const rows = Math.max(1, Math.ceil(mesh.materials.length / 1024));
+    const words = new Uint32Array(rows * 1024);
+    words.set(mesh.materials);
+    const materials = this.texture(gl.TEXTURE_2D);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32UI, 1024, rows, 0, gl.RED_INTEGER, gl.UNSIGNED_INT, words);
+    return { vao, buffer, groups: mesh.groups, materials };
   }
 
   private addControls(): void {
@@ -204,6 +311,8 @@ export class Viewer {
   private draw(mesh: GpuMesh, eye: number[]): void {
     const gl = this.gl;
     gl.bindVertexArray(mesh.vao);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, mesh.materials);
     gl.uniformMatrix4fv(this.uniforms.uMatrix, false, this.matrix(eye));
     const group = (g: number, blended: boolean) => {
       const [first, count] = mesh.groups[g];
@@ -230,8 +339,10 @@ export class Viewer {
 
   private readonly frame = (time: number): void => {
     requestAnimationFrame(this.frame);
-    this.move(Math.min(0.1, (time - this.lastTime) / 1000));
+    const seconds = Math.min(0.1, (time - this.lastTime) / 1000);
     this.lastTime = time;
+    this.move(seconds);
+    for (this.pending += seconds; this.pending >= FRAME; this.pending -= FRAME) this.tick();
     if (this.canvas.clientWidth && this.canvas.clientHeight) this.render();
   };
 
@@ -245,16 +356,53 @@ export class Viewer {
       c.height = height;
     }
     gl.viewport(0, 0, width, height);
-    gl.clearColor(this.background[0] / 255, this.background[1] / 255, this.background[2] / 255, 1);
+    const zone = this.zone();
+    const [r, g, b] = zone?.skyColor ?? [0, 0, 0];
+    gl.clearColor(r / 255, g / 255, b / 255, 1);
+    gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    if (!this.world || !this.sky) return;
+    if (!this.world || !this.level) return;
     gl.useProgram(this.program);
+    const u = this.uniforms;
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.pages);
-    gl.uniform1i(this.uniforms.uTextured, Number(this.textured));
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.templates);
+    gl.uniform1i(u.uPages, 0);
+    gl.uniform1i(u.uMaterials, 1);
+    gl.uniform1i(u.uTemplates, 2);
+    gl.uniform1i(u.uTextured, Number(this.textured));
+    gl.uniform1i(u.uTimer, this.timer);
+    const effect = this.effects && zone ? worldEffect(zone) : 0;
+    const light = ({ color, amount }: Light) => [...color.map((c) => c / 255), amount / 4096];
+    gl.uniform4fv(u.uPlain, light(this.level.atmosphere.plain));
+    gl.uniform4fv(u.uMarked, light(this.level.atmosphere.marked));
+    gl.uniform2fv(u.uFog, zone ? [fogStart(zone, this.level.id), 2 ** zone.fogShift / 4096] : [0, 0]);
+    gl.uniform3fv(u.uFogColor, (zone?.fogColor ?? [0, 0, 0]).map((c) => c / 255));
+    gl.uniform3fv(u.uLight, this.position); // in the game the light follows Crash or Aku Aku
+    gl.uniform1fv(u.uWobble, this.wobble.map(Math.abs));
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
-    this.draw(this.sky, [0, 0, 0]);
+    gl.uniform1i(u.uEffect, effect === 0x10 ? 0 : effect); // the plain fog renderer leaves the sky alone
+    for (const eid of zone?.worlds ?? []) {
+      const sky = this.skies.get(eid);
+      if (sky) this.draw(sky, [0, 0, 0]);
+    }
     gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.uniform1i(u.uEffect, effect);
     this.draw(this.world, this.position);
   }
+}
+
+/** Which world renderer the game would use; same order of checks as game_loop (80012410). */
+function worldEffect({ flags }: Zone): number {
+  if (flags & 0x400) return 0x400;
+  if ((flags & 0x210) === 0x210) return 0x210;
+  return [0x10, 0x100, 0x200].find((f) => flags & f) ?? 0;
+}
+
+/** Depth where the fog begins (world_draw_fog, 80019BCC). */
+function fogStart(zone: Zone, level: number): number {
+  if (level === 0x14 || level === 0x16) return zone.far - 1600; // the game also moves it with g[3], taken as 0 here
+  return zone.far - 800 - (zone.fogShift === 1 ? 1200 : 0);
 }
