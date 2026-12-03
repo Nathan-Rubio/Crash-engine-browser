@@ -24,6 +24,7 @@ Open the address it prints, choose your `extracted` folder and pick a level.
 | `src/atmosphere.ts` | per-level light animation |
 | `src/ram.ts` | flat PS1-style memory: entries copied in at 0x80000000+ with the game's loaded layout |
 | `src/vm.ts` | GOOL interpreter ported from the game: spawning, states, events, bytecode, animation, physics |
+| `src/collision.ts` | world collision ported from the game: zone octrees, floor/wall/ceiling steps, ray and ground queries |
 | `src/model.ts` | SVTX/CVTX frame + TGEO model to world-style geometry |
 | `src/objects.ts` | turns running objects into model matrices and camera-facing sprites |
 | `src/mesh.ts` | world geometry to GPU vertices |
@@ -33,7 +34,8 @@ Open the address it prints, choose your `extracted` folder and pick a level.
 | `src/main.ts` | the page: folder picker, level list, level summary |
 | `test/dump.ts` | prints a digest of every entry, to compare with the Python tools |
 | `test/vm.ts` | runs the interpreter on every level without a browser: `node test/vm.ts <extracted folder> [level ids]` |
+| `test/collision.ts` | drops and walks a probe at Crash's start in every level: `node test/collision.ts <extracted folder> [level ids]` |
 
 ## Next
 
-World collision for objects, Crash himself (player input), sound, the game's model lighting, SLST draw order.
+Crash himself (player input and the game camera), solid objects (crates to stand on), sound, the game's model lighting, SLST draw order.

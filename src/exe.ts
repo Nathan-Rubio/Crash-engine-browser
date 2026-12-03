@@ -13,6 +13,9 @@ export interface ExeTables {
   /** Quarter-wave sine (1025 entries, 4096 = 1.0) and arctangent (1025 entries, 4096 = a full turn). */
   sin: Int16Array;
   atan: Int16Array;
+  /** Wall map footprint (32 rows of 32 bits) and nearest-free-cell search order (152 pairs), used by collision. */
+  wallDisc: Uint32Array;
+  wallSearch: Int8Array;
 }
 
 const table = (dv: DataView, address: number) =>
@@ -32,5 +35,7 @@ export function readExe(exe: Uint8Array): ExeTables {
     lightning: Array.from({ length: 6 }, (_, i) => list(dv.getUint32(0x80053054 - BASE + 4 * i, true))),
     sin: table(dv, 0x8005306c),
     atan: table(dv, 0x80054d1c),
+    wallDisc: Uint32Array.from({ length: 32 }, (_, i) => dv.getUint32(0x80052cf4 - BASE + 4 * i, true)),
+    wallSearch: Int8Array.from(exe.subarray(0x80052a34 - BASE, 0x80052a34 - BASE + 2 * 152)),
   };
 }

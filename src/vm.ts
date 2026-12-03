@@ -1,6 +1,8 @@
 // GOOL: the game's object scripts. A port of gool_interpret (800201DC) and the object routines around it
 // (spawn, state changes, events, per-frame update, physics, entity paths). Function names are the Ghidra names.
-// Left out for now: the player, world collision, sound, the HUD and anything drawn in screen space.
+// World collision is in collision.ts. Left out for now: the player, solid objects, sound, the HUD and anything drawn
+// in screen space.
+import { Collision, computedWallTables } from "./collision.ts";
 import { NULL_EID, type Nsf } from "./nsf.ts";
 import { BASE, Ram } from "./ram.ts";
 
@@ -24,9 +26,12 @@ const LISTS = 9; // g_objectLists 0-7, then the free list
 const POOL = 512; // the game has 96 objects, but here every entity of the level is spawned at once
 const MAX_STEPS = 200000;
 
+/** Tables from SCUS_949.00 (see exe.ts); the wall tables are computed when missing. */
 export interface Trig {
   sin: Int16Array;
   atan: Int16Array;
+  wallDisc?: Uint32Array;
+  wallSearch?: Int8Array;
 }
 
 /** What the renderer needs from one live object. */
@@ -45,6 +50,9 @@ export class Gool {
   readonly ram: Ram;
   private readonly trig: Trig;
   private readonly nsf: Nsf;
+  private readonly level: number;
+  /** World collision (also used directly by tests, and later by the player). */
+  readonly world: Collision;
   private readonly lists: number[] = [];
   private readonly globals: number;
   private readonly imm: number;
@@ -96,6 +104,19 @@ export class Gool {
       if (eid === startZone) this.currentZone = zone;
     }
     this.currentZone ||= this.zones[0] ?? 0;
+    this.level = level;
+    const fallback = computedWallTables();
+    const vm = this;
+    this.world = new Collision(
+      ram,
+      { disc: trig.wallDisc ?? fallback.disc, search: trig.wallSearch ?? fallback.search },
+      {
+        level,
+        get frameCount() { return vm.frameCount; },
+        get currentZone() { return vm.currentZone; },
+        sendEvent: (target, event, arg) => void vm.sendEvent(0, target, event, 1, vm.argBuffer([arg])),
+      },
+    );
   }
 
   // ---------------------------------------------------------------------------------------------- level objects
@@ -1242,26 +1263,35 @@ export class Gool {
     }
   }
 
-  /** Opcode 0x8E: collision and floor queries. There is no world collision yet: nothing is hit and nothing moves. */
+  /**
+   * Opcode 0x8E: collision queries (sub = bits 18-20). 0 bounces a point from the object's middle along vector a, 1
+   * drops the object's position to the floor below it; both leave the point in vector b and the cell in the result.
+   * The lighting probes (2-6) are not done: they leave the position in vector b and 0 in the result.
+   */
   private collision(obj: number, w: number): void {
+    const ram = this.ram;
     const B = w & 0xfff;
     this.ref(obj, B);
+    const va = obj + POS + 12 * ((w >>> 12) & 7);
     const vb = obj + POS + 12 * ((w >>> 15) & 7);
     const sub = (w >>> 18) & 7;
     if (sub === 6) return;
-    const pos = this.vec(obj + POS);
-    this.ram.w32(obj + RESULT, 0);
-    if (B !== 0xbe0) {
-      const d = this.dst(obj, B);
-      const out = sub === 0 ? this.vec(obj + POS + 12 * ((w >>> 12) & 7)) : [0, 0, 0];
-      this.setVec(d, out);
-    }
-    this.setVec(vb, sub === 0 ? this.vec(obj + POS + 12 * ((w >>> 12) & 7)) : pos);
+    const p = this.vec(obj + POS);
+    let out = [0, 0, 0];
+    if (sub === 0) {
+      p[1] += Math.trunc(ram.r32(obj + BOX + 0x10) / 2);
+      out = this.vec(va);
+      ram.w32(obj + RESULT, this.world.lineTest(obj, p, out));
+    } else if (sub === 1) {
+      ram.w32(obj + RESULT, this.world.groundBelow(obj, p));
+    } else ram.w32(obj + RESULT, 0);
+    if (B !== 0xbe0) this.setVec(this.dst(obj, B), out);
+    this.setVec(vb, p);
   }
 
   // ------------------------------------------------------------------------------------------- physics, paths
 
-  /** gool_object_physics, without the player's controller block, touch tests and world collision. */
+  /** gool_object_physics, without the player's controller block and touch tests. */
   private physics(obj: number): void {
     const ram = this.ram;
     const mode = ram.r32(obj + MODE);
@@ -1278,10 +1308,8 @@ export class Gool {
       const before = this.vec(obj + POS);
       const step = this.vec(obj + VEL).map((v) => this.perFrame(v));
       if (mode & 8) {
-        // move_with_collision: no collision data yet, so walk on the level and keep the height
-        ram.w32(obj + POS, before[0] + step[0]);
-        ram.w32(obj + POS + 8, before[2] + step[2]);
-        ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) | 1);
+        ram.w32(obj + LAST_EVENT, 0xff);
+        this.world.move(obj, step);
       } else this.setVec(obj + POS, before.map((v, i) => v + step[i]));
       if (mode & 0x8000) {
         const p = [0, 0, 0];
@@ -1303,7 +1331,7 @@ export class Gool {
         }
       }
     }
-    if (mode & 0x20 && !(mode & 8)) {
+    if (mode & 0x20) {
       const vy = ram.r32(obj + VEL + 4) - Math.min(this.dt, 0x66) * 4000;
       ram.w32(obj + VEL + 4, Math.max(vy, -0x2ee000));
     }
