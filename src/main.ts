@@ -3,11 +3,11 @@ import { LEVEL_NAMES } from "./levels.ts";
 import { Atmosphere } from "./atmosphere.ts";
 import { readExe, type ExeTables } from "./exe.ts";
 import { buildMesh, STRIDE } from "./mesh.ts";
-import { entryCount, goolMap, loadingBanner, startZone } from "./nsd.ts";
+import { entryCount, goolMap, loadingBanner, projection, startPath, startZone } from "./nsd.ts";
 import { modelFrame, objectSprites, screenSprites, spriteWorlds } from "./objects.ts";
 import { entryName, loadNsf, NULL_EID, TYPES, type Nsf } from "./nsf.ts";
 import { pagePreview } from "./texture.ts";
-import { Viewer } from "./viewer.ts";
+import { type CameraMode, Viewer } from "./viewer.ts";
 import { computedTrig, Gool } from "./vm.ts";
 import { decodeWgeo, type World } from "./wgeo.ts";
 import { decodeZone, type CameraPoint } from "./zones.ts";
@@ -70,17 +70,18 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
   const build = (list: World[]) => buildMesh(list, layers, exeTables !== null);
   const world = build([...worlds.values()].filter((w) => !w.sky));
   const skies = new Map([...worlds].filter(([, w]) => w.sky).map(([eid, w]) => [eid, build([w])]));
-  const vm = new Gool(nsf, id, goolMap(nsd), [...zones.keys()], startZone(nsd), exeTables ?? computedTrig());
+  const vm = new Gool(nsf, id, goolMap(nsd), [...zones.keys()], startZone(nsd), exeTables ?? computedTrig(), startPath(nsd));
   const spawned = vm.spawnEntities();
   if (!viewer) {
     viewer = new Viewer($<HTMLCanvasElement>("view"));
-    viewer.onPlayChange = showMode;
+    viewer.onModeChange = showMode;
   }
   viewer.load({
     id,
     world,
     skies,
     zones: [...zones.values()],
+    projection: projection(nsd),
     objects: {
       vm,
       model: (eid, frame) => {
@@ -261,15 +262,17 @@ $("objects").addEventListener("change", (e) => {
 $("reset").addEventListener("click", () => {
   if (viewer && start) viewer.moveTo(start);
 });
-$("camera").addEventListener("click", () => viewer?.setPlay(!viewer.play));
+$("camera").addEventListener("change", (e) => viewer?.setCameraMode((e.target as HTMLSelectElement).value as CameraMode));
 
-/** Shows the controls for the current mode on the bar. */
+/** Shows the controls for the current camera on the bar. */
 function showMode(): void {
   if (!viewer) return;
-  const playing = viewer.playing();
-  $("camera").setAttribute("aria-pressed", String(!viewer.play));
-  $("help").textContent = playing
-    ? "Click the view. Arrows/WASD move, Space/K jump, J/Shift or L spin, drag to turn the camera, wheel to zoom, C free camera. Gamepads work too"
-    : "Click the view, then WASD to fly, Q/E down/up, Shift faster, drag to look, wheel for speed" +
-      (viewer.play ? "" : ", C to follow Crash");
+  const mode = viewer.cameraMode;
+  $<HTMLSelectElement>("camera").value = mode;
+  const pad = "Click the view. Arrows/WASD move, Space/K jump, J/Shift or L spin";
+  $("help").textContent = !viewer.playing()
+    ? "Click the view, then WASD to fly, Q/E down/up, Shift faster, drag to look, wheel for speed, C to change camera"
+    : mode === "orbit"
+      ? `${pad}, drag to turn the camera, wheel to zoom, C to change camera. Gamepads work too`
+      : `${pad}, C to change camera. Gamepads work too`;
 }

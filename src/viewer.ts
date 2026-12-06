@@ -1,4 +1,4 @@
-// WebGL2 view of a level: Crash with a chase camera (play mode), or a free-fly camera to explore.
+// WebGL2 view of a level: Crash seen through the game's own camera or an orbit camera, or a free-fly camera to explore.
 import type { Atmosphere, Light } from "./atmosphere.ts";
 import { STRIDE, type Mesh } from "./mesh.ts";
 import { modelMatrix } from "./objects.ts";
@@ -132,8 +132,14 @@ interface GpuMesh {
   materials: WebGLTexture;
 }
 
+/** game: the game's camera paths; orbit: a chase camera turned with the mouse; free: fly anywhere, Crash left alone. */
+export type CameraMode = "game" | "orbit" | "free";
+const CAMERA_MODES: CameraMode[] = ["game", "orbit", "free"];
+
 export interface Level {
   id: number;
+  /** The game's projection distance H (288 in gameplay levels); the game camera sees with focal length H / 192. */
+  projection: number;
   world: Mesh;
   /** Sky domes by WGEO EID; the current zone says which ones to draw. */
   skies: Map<number, Mesh>;
@@ -162,10 +168,11 @@ export class Viewer {
   readonly position = [0, 0, 0];
   yaw = 0;
   pitch = 0;
+  roll = 0;
   speed = 3000; // world units per second
-  /** Play mode: the pad drives Crash and the camera follows him. Off (or no Crash): the free-fly camera. */
-  play = true;
-  distance = 2400; // chase camera distance from Crash (world units)
+  /** Game and orbit: the pad drives Crash and the camera follows him. Free (or no Crash): the free-fly camera. */
+  cameraMode: CameraMode = "game";
+  distance = 2400; // orbit camera distance from Crash (world units)
 
   private readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGL2RenderingContext;
@@ -270,18 +277,19 @@ export class Viewer {
     return best;
   }
 
-  /** Called when play mode is switched (C key or setPlay). */
-  onPlayChange: (() => void) | null = null;
+  /** Called when the camera mode changes (C key or setCameraMode). */
+  onModeChange: (() => void) | null = null;
 
-  setPlay(on: boolean): void {
-    this.play = on;
-    if (on) this.pitch = Math.max(-1.4, Math.min(0.3, this.pitch));
-    this.onPlayChange?.();
+  setCameraMode(mode: CameraMode): void {
+    this.cameraMode = mode;
+    this.roll = 0; // only the game camera rolls; it sets roll again on its next frame
+    if (mode === "orbit") this.pitch = Math.max(-1.4, Math.min(0.3, this.pitch));
+    this.onModeChange?.();
   }
 
-  /** True while Crash is in the level and play mode is on. */
+  /** True while Crash is in the level and the pad drives him (game or orbit camera). */
   playing(): boolean {
-    return this.play && !!this.level?.objects.vm.crash();
+    return this.cameraMode !== "free" && !!this.level?.objects.vm.crash();
   }
 
   /** Held pad bits from the keyboard and the first connected gamepad (play mode only: free mode leaves Crash alone). */
@@ -318,6 +326,7 @@ export class Viewer {
     point.position.forEach((v, i) => (this.position[i] = v));
     this.pitch = (point.angles[0] / 2048) * Math.PI;
     this.yaw = (point.angles[1] / 2048) * Math.PI;
+    this.roll = 0;
   }
 
   private upload(mesh: Mesh): GpuMesh {
@@ -346,7 +355,9 @@ export class Viewer {
     c.tabIndex = 0;
     c.addEventListener("keydown", (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.code === "Tab") return;
-      if (e.code === "KeyC" && !e.repeat) this.setPlay(!this.play);
+      if (e.code === "KeyC" && !e.repeat) {
+        this.setCameraMode(CAMERA_MODES[(CAMERA_MODES.indexOf(this.cameraMode) + 1) % CAMERA_MODES.length]);
+      }
       this.keys.add(e.code);
       e.preventDefault();
     });
@@ -354,28 +365,54 @@ export class Viewer {
     c.addEventListener("blur", () => this.keys.clear());
     c.addEventListener("pointerdown", (e) => c.setPointerCapture(e.pointerId));
     c.addEventListener("pointermove", (e) => {
-      if (!c.hasPointerCapture(e.pointerId)) return;
+      if (!c.hasPointerCapture(e.pointerId) || this.gameView()) return;
       this.yaw -= e.movementX * 0.004;
       const [low, high] = this.playing() ? [-1.4, 0.3] : [-1.55, 1.55];
       this.pitch = Math.max(low, Math.min(high, this.pitch - e.movementY * 0.004));
     });
     c.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      if (this.gameView()) return;
       const step = e.deltaY < 0 ? 1.2 : 1 / 1.2;
       if (this.playing()) this.distance = Math.max(400, Math.min(6000, this.distance / step));
       else this.speed = Math.max(200, Math.min(50000, this.speed * step));
-      e.preventDefault();
     }, { passive: false });
   }
 
+  /** Camera axes from yaw, pitch and roll, as camera_setup_matrices (80017A14) builds them. */
   private axes() {
     const [sy, cy, sp, cp] = [Math.sin(this.yaw), Math.cos(this.yaw), Math.sin(this.pitch), Math.cos(this.pitch)];
-    return { right: [cy, 0, -sy], up: [sy * sp, cp, cy * sp], forward: [-cp * sy, sp, -cp * cy] };
+    const right0 = [cy, 0, -sy];
+    const up0 = [sy * sp, cp, cy * sp];
+    const forward = [-cp * sy, sp, -cp * cy];
+    if (!this.roll) return { right: right0, up: up0, forward };
+    const [sz, cz] = [Math.sin(this.roll), Math.cos(this.roll)];
+    return { right: right0.map((v, i) => cz * v + sz * up0[i]), up: up0.map((v, i) => cz * v - sz * right0[i]), forward };
   }
 
-  /** Where the camera looks from: the free-fly position, or behind and above Crash in play mode. */
+  /** True while the game's camera drives the view. */
+  private gameView(): boolean {
+    return this.cameraMode === "game" && this.playing();
+  }
+
+  /** Focal length (vertical, for a 4:3 view): the game's projection for the game camera, else 50 degrees. */
+  private focal(): number {
+    return this.gameView() && this.level ? this.level.projection / 192 : FOCAL;
+  }
+
+  /** Where the camera looks from: the game camera, behind and above Crash (orbit), or the free-fly position. */
   private follow(seconds: number): void {
-    const crash = this.level?.objects.vm.crash();
-    if (!this.play || !crash) return;
+    const vm = this.level?.objects.vm;
+    const crash = vm?.crash();
+    if (this.cameraMode === "free" || !vm || !crash) return;
+    if (this.cameraMode === "game") {
+      // the game camera, as the camera paths place it; before it has a path (or while Crash is gone) the view stays put
+      const game = vm.gameCamera();
+      if (!game) return;
+      game.position.forEach((v, i) => (this.position[i] = v));
+      [this.pitch, this.yaw, this.roll] = game.rotation.map((a) => (a / 2048) * Math.PI);
+      return;
+    }
     // the right stick turns the camera too
     for (const pad of navigator.getGamepads?.() ?? []) {
       if (!pad) continue;
@@ -391,7 +428,7 @@ export class Viewer {
 
   /** The point the view is about: Crash in play mode, else the camera. */
   private focus(): number[] {
-    const crash = this.play ? this.level?.objects.vm.crash() : null;
+    const crash = this.cameraMode !== "free" ? this.level?.objects.vm.crash() : null;
     return crash ? crash.position : this.position;
   }
 
@@ -410,9 +447,9 @@ export class Viewer {
   private matrix(eye: number[]): Float32Array {
     const { right, up, forward } = this.axes();
     const [near, far] = [30, 300000];
-    const f = FOCAL;
+    const f = this.focal();
     const dot = (a: number[]) => a[0] * eye[0] + a[1] * eye[1] + a[2] * eye[2];
-    const sx = (f * this.canvas.height) / this.canvas.width;
+    const sx = (f * 3) / 4; // the view is always 4:3, like the PS1 screen (see render)
     const a = (far + near) / (far - near);
     const b = (-2 * far * near) / (far - near);
     const m = new Float32Array(16);
@@ -423,20 +460,14 @@ export class Viewer {
 
   /** Focal length that takes camera space onto the PS1 screen as screenMatrix places it (see ScreenView). */
   private screenFocal(): number {
-    const { width, height } = this.canvas;
-    return (FOCAL * height) / Math.min(height, (width * 3) / 4);
+    return this.focal();
   }
 
-  /**
-   * The PS1 screen (512 x 240, shown at 4:3) fitted into the canvas, for the screen-space objects: x right and y up in
-   * pixels from its centre.
-   */
+  /** The PS1 screen (512 x 240, shown at 4:3) for the screen-space objects: x right and y up in pixels from its centre. */
   private screenMatrix(): Float32Array {
-    const { width, height } = this.canvas;
-    const h = Math.min(height, (width * 3) / 4);
     const m = new Float32Array(16);
-    m[0] = (h * 4) / 3 / 256 / width;
-    m[5] = h / 120 / height;
+    m[0] = 1 / 256;
+    m[5] = 1 / 120;
     m[10] = 1;
     m[15] = 1;
     return m;
@@ -491,7 +522,16 @@ export class Viewer {
       c.width = width;
       c.height = height;
     }
-    gl.viewport(0, 0, width, height);
+    // black bars around a 4:3 view, the PS1 screen's shape, so the picture and the HUD sit as they did on a TV
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const w = Math.min(width, Math.round((height * 4) / 3));
+    const h = Math.min(height, Math.round((width * 3) / 4));
+    const [x0, y0] = [Math.floor((width - w) / 2), Math.floor((height - h) / 2)];
+    gl.viewport(x0, y0, w, h);
+    gl.scissor(x0, y0, w, h);
+    gl.enable(gl.SCISSOR_TEST);
     const zone = this.zone();
     const [r, g, b] = zone?.skyColor ?? [0, 0, 0];
     gl.clearColor(r / 255, g / 255, b / 255, 1);
@@ -544,7 +584,7 @@ export class Viewer {
       }
       if (mesh) this.draw(mesh, eye, modelMatrix(view));
     }
-    const key = `${this.timer},${this.yaw},${this.pitch}`;
+    const key = `${this.timer},${this.yaw},${this.pitch},${this.roll}`;
     if (key !== this.spriteView) {
       const { right, up } = this.axes();
       this.release(this.sprites);

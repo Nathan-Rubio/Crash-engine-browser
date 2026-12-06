@@ -12,9 +12,12 @@ locally in the browser; nothing is uploaded.
 
 Open the address it prints, choose your `extracted` folder and pick a level.
 
-Click the view to play: arrows or WASD move Crash, Space or K jumps, J, Shift or L spins, drag turns the camera and
-the wheel zooms. A gamepad works too (standard mapping, left stick or d-pad, right stick turns the camera). Press C or
-"Free camera" to fly around the level instead (WASD, Q/E, Shift faster); Crash waits until you switch back.
+Click the view to play: arrows or WASD move Crash, Space or K jumps, J, Shift or L spins. A gamepad works too
+(standard mapping, left stick or d-pad). The camera menu (or C, which cycles) picks the view: **Game camera** (the
+default) follows the level's own camera paths with the game's field of view; **Orbit camera** is a chase camera you turn
+by dragging (or with the right stick) and zoom with the wheel; **Free camera** flies around the level (WASD, Q/E,
+Shift faster) while Crash waits until you switch back. The view is always 4:3, the PS1 screen's shape, with black bars
+around it on wider windows.
 
 The Scripts tab shows the level's GOOL scripts decompiled into readable pseudo-code, one object type at a time.
 
@@ -39,11 +42,12 @@ decompile cleanly.
 | File | Does |
 |---|---|
 | `src/nsf.ts` | NSF chunks (with decompression), entries, entry names |
-| `src/nsd.ts` | NSD header: entry count, loading banner |
+| `src/nsd.ts` | NSD header: entry count, loading banner, start zone and camera path, GOOL map, projection distance |
 | `src/wgeo.ts` | world geometry |
 | `src/zones.ts` | zones: world list, camera paths, sky colour, objects |
 | `src/exe.ts` | tables read from SCUS_949.00 (UV templates, light flicker) |
 | `src/atmosphere.ts` | per-level light animation |
+| `src/camera.ts` | the game's camera ported: camera paths and their links between zones, scripted paths, the follow camera's look-ahead/pan/height/distance offsets and nearest-point search |
 | `src/ram.ts` | flat PS1-style memory: entries copied in at 0x80000000+ with the game's loaded layout |
 | `src/vm.ts` | GOOL interpreter ported from the game: per-zone spawning (crate stacks included), states, events, bytecode, animation, physics, touch tests between Crash and objects, Crash's pad input and run physics, the HUD objects |
 | `src/gool/decompile.ts` | GOOL decompiler: lifts bytecode into expressions, builds control flow, structures it and prints pseudo-code |
@@ -52,7 +56,7 @@ decompile cleanly.
 | `src/model.ts` | SVTX/CVTX frame + TGEO model to world-style geometry |
 | `src/objects.ts` | turns running objects into model matrices, camera-facing sprites, and the screen-space HUD (sprites and printf text in the game's fonts) |
 | `src/mesh.ts` | world geometry to GPU vertices |
-| `src/viewer.ts` | WebGL2 drawing (palettes, blending, texture animation, fog and light done like the PS1), the chase camera and the fly camera, keyboard and gamepad input |
+| `src/viewer.ts` | WebGL2 drawing (palettes, blending, texture animation, fog and light done like the PS1), the game, orbit and fly cameras, keyboard and gamepad input |
 | `src/texture.ts` | texture pages: raw preview |
 | `src/levels.ts` | level ID to name table |
 | `src/main.ts` | the page: folder picker, level list, level summary, Scripts tab |
@@ -65,4 +69,4 @@ decompile cleanly.
 
 ## Next
 
-The game's camera paths, the pause screen, respawning at checkpoints, sound, the game's model lighting, SLST draw order.
+Camera path modes 7 and 8 and the death close-up camera, the pause screen, respawning at checkpoints, sound, the game's model lighting, SLST draw order.

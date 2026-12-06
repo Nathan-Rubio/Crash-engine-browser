@@ -3,7 +3,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { readExe } from "../src/exe.ts";
-import { goolMap, startZone } from "../src/nsd.ts";
+import { goolMap, startPath, startZone } from "../src/nsd.ts";
 import { loadNsf } from "../src/nsf.ts";
 import { computedTrig, Gool } from "../src/vm.ts";
 
@@ -27,7 +27,7 @@ for (const id of ids.sort()) {
   const zones = [...nsf.entries.values()].filter((e) => e.type === 7).map((e) => e.eid);
   const level = parseInt(id, 16);
   try {
-    const vm = new Gool(nsf, level, goolMap(nsd), zones, startZone(nsd), trig);
+    const vm = new Gool(nsf, level, goolMap(nsd), zones, startZone(nsd), trig, startPath(nsd));
     const spawned = vm.spawnEntities();
     vm.tick([0, 0, 0]);
     const start = new Map(vm.views().map((v) => [v.id, v]));

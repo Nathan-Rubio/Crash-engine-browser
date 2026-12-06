@@ -1,6 +1,7 @@
 // GOOL: the game's object scripts. A port of gool_interpret (800201DC) and the object routines around it
 // (spawn, state changes, events, per-frame update, physics, entity paths). Function names are the Ghidra names.
 // World collision is in collision.ts. Left out for now: sound, pausing, and checkpoints.
+import { Camera } from "./camera.ts";
 import { boxesTouch, Collision, computedWallTables, type Solid } from "./collision.ts";
 import { entryName, NULL_EID, type Nsf } from "./nsf.ts";
 import { BASE, Ram } from "./ram.ts";
@@ -87,6 +88,8 @@ export class Gool {
   private readonly level: number;
   /** World collision (also used directly by tests, and later by the player). */
   readonly world: Collision;
+  /** The game's camera; it decides the current zone once Crash is in the level. */
+  readonly camera: Camera;
   private readonly lists: number[] = [];
   private readonly globals: number;
   private readonly imm: number;
@@ -121,10 +124,12 @@ export class Gool {
   private padPressed = 0;
   private padPrevPressed = 0;
   private cameraYaw = 0;
-  private camera = [0, 0, 0]; // world units
+  private eye = [0, 0, 0]; // the viewer's camera, world units
   private view: ScreenView | null = null;
 
-  constructor(nsf: Nsf, level: number, goolMap: number[], zoneEids: number[], startZone: number | null, trig: Trig) {
+  constructor(
+    nsf: Nsf, level: number, goolMap: number[], zoneEids: number[], startZone: number | null, trig: Trig, startPath = 0,
+  ) {
     this.nsf = nsf;
     this.trig = trig;
     const ram = (this.ram = new Ram(nsf));
@@ -175,6 +180,18 @@ export class Gool {
         contact: (a, aBox, b, bBox) => vm.contact(a, aBox, b, bBox),
       },
     );
+    this.camera = new Camera(ram, {
+      level,
+      player: () => (this.crashAlive ? this.player : 0),
+      padHeld: () => this.padHeld,
+      frameCount: () => this.frameCount,
+      global: (n) => ram.r32(this.globals + 4 * n),
+      setGlobal: (n, v) => ram.w32(this.globals + 4 * n, v),
+      sin: (a) => this.sin(a),
+      cos: (a) => this.cos(a),
+      enterZone: (zone) => this.enterZone(zone),
+    });
+    if (this.currentZone) this.camera.start(this.currentZone, startPath);
     // level_init_objects (80011DD0): the HUD in list 1 — lives (g[7]), fruit (g[6]) and bonus tokens (g[14]); the map
     // and three other levels have none, and so do the leftover levels without GOOL entries (04)
     if (![0x19, 0x2d, 0x38, 0x39].includes(level) && (goolMap[4] ?? NULL_EID) !== NULL_EID && goolMap[4]) {
@@ -203,7 +220,7 @@ export class Gool {
 
   /**
    * The zone part of camera_set_path (80025A60): objects of zones that stop being neighbours are despawned, and new
-   * neighbours are marked for spawning. The game's current zone is the camera's; here it is Crash's.
+   * neighbours are marked for spawning. The current zone is the game camera's (before Crash exists, the viewer's).
    */
   private enterZone(zone: number): void {
     if (!zone) return;
@@ -393,7 +410,7 @@ export class Gool {
    */
   tick(camera: number[], yaw = 0, buttons = 0, view: ScreenView | null = null): void {
     const ram = this.ram;
-    this.camera = [...camera];
+    this.eye = [...camera];
     this.view = view;
     // pad_update: up cancels down, left cancels right; "pressed" leaves out L3/R3 (0x600)
     let held = buttons;
@@ -410,10 +427,15 @@ export class Gool {
       for (let a = 0; a < 3; a++) ram.w32(this.player + POS + 4 * a, Math.round(camera[a] * 256));
       ram.w32(this.player + FRAME_UPDATED, this.frameCount);
     }
-    // objects live in the zones around Crash (or the camera, before he exists)
-    const at = this.crashAlive ? ram.r32(this.player + ZONE) : this.zoneHolding(camera.map((v) => Math.round(v * 256)));
+    // objects live in the zones around the game camera (camera_update, before the objects), or the viewer's camera
+    // before Crash exists
     if (!this.zoneReady) this.enterZone(this.currentZone);
-    if (at) this.enterZone(at);
+    if (this.crashAlive && this.camera.path) {
+      this.camera.update();
+    } else {
+      const at = this.crashAlive ? ram.r32(this.player + ZONE) : this.zoneHolding(camera.map((v) => Math.round(v * 256)));
+      if (at) this.enterZone(at);
+    }
     this.spawnPending();
     // gool_update_all (8001D5EC)
     this.solids.length = 0;
@@ -496,6 +518,13 @@ export class Gool {
     this.setVec(this.player + VEL, [0, 0, 0]);
     const zone = this.zoneHolding(q) || this.zones.find((z) => this.world.contains(z, q)) || 0;
     if (zone) this.ram.w32(this.player + ZONE, zone);
+    this.camera.seat(this.zones);
+  }
+
+  /** The game camera's place (world units) and angles (pitch, yaw, roll; 4096 to a turn), once Crash is in the level. */
+  gameCamera(): { position: number[]; rotation: number[] } | null {
+    if (!this.crashAlive || !this.camera.path) return null;
+    return { position: this.camera.position.map((v) => v / 256), rotation: [...this.camera.rotation] };
   }
 
   /**
@@ -1549,7 +1578,7 @@ export class Gool {
       forward: [-Math.sin(yaw), 0, -Math.cos(yaw)],
       focal: 1 / Math.tan((25 * Math.PI) / 180),
     };
-    const rel = p.map((x, i) => x / 256 - this.camera[i]);
+    const rel = p.map((x, i) => x / 256 - this.eye[i]);
     const dot = (a: number[]) => a[0] * rel[0] + a[1] * rel[1] + a[2] * rel[2];
     const z = Math.max(1, dot(v.forward));
     return [

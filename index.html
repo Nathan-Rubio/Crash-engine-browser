@@ -23,7 +23,11 @@
           <label><input id="textured" type="checkbox" checked /> Textures</label>
           <label><input id="effects" type="checkbox" checked /> Fog and light</label>
           <label><input id="objects" type="checkbox" checked /> Objects</label>
-          <button id="camera" aria-pressed="false">Free camera</button>
+          <select id="camera" aria-label="Camera">
+            <option value="game">Game camera</option>
+            <option value="orbit">Orbit camera</option>
+            <option value="free">Free camera</option>
+          </select>
           <button id="reset">Back to start</button>
           <span id="help"></span>
         </div>

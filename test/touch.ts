@@ -7,7 +7,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { readExe } from "../src/exe.ts";
-import { goolMap, startZone } from "../src/nsd.ts";
+import { goolMap, startPath, startZone } from "../src/nsd.ts";
 import { loadNsf } from "../src/nsf.ts";
 import { computedTrig, Gool, PAD } from "../src/vm.ts";
 
@@ -35,7 +35,7 @@ for (const id of ids.sort()) {
 
   /** A fresh run, past the warp-in; null when the level has no Crash. */
   const fresh = (): Gool | null => {
-    const vm = new Gool(nsf, parseInt(id, 16), goolMap(nsd), zones, startZone(nsd), trig);
+    const vm = new Gool(nsf, parseInt(id, 16), goolMap(nsd), zones, startZone(nsd), trig, startPath(nsd));
     vm.spawnEntities();
     if (!vm.crash()) return null;
     // past the warp-in, and past frame 60 (Crash's script allows a spin 60 frames after the last one, at frame 0)

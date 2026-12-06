@@ -17,6 +17,22 @@ export function startZone(nsd: Uint8Array): number | null {
   return o + 4 <= nsd.length ? view(nsd).getUint32(o, true) : null;
 }
 
+/** Index of the camera path the level starts on, in the start zone (word 3 of the level header). */
+export function startPath(nsd: Uint8Array): number {
+  const o = 0x520 + entryCount(nsd) * 8 + 12;
+  return o + 4 <= nsd.length ? view(nsd).getUint32(o, true) : 0;
+}
+
+/**
+ * The game's projection distance H (GTE H register, DAT_800578d0) from the level header word after the GOOL map:
+ * 0x5A gives 288 (every gameplay level). Missing or unknown values fall back to 288.
+ */
+export function projection(nsd: Uint8Array): number {
+  const o = 0x520 + entryCount(nsd) * 8 + 0x114;
+  const value = o + 4 <= nsd.length ? view(nsd).getUint32(o, true) : 0;
+  return ({ 0x1e: 960, 0x25: 800, 0x37: 500, 0x3c: 460, 0x5a: 288 } as Record<number, number>)[value] ?? 288;
+}
+
 /** The level's GOOL map: object type -> GOOL entry EID (64 slots in the level header). */
 export function goolMap(nsd: Uint8Array): number[] {
   const o = 0x520 + entryCount(nsd) * 8 + 0x14;
