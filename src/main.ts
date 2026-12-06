@@ -1,10 +1,11 @@
+import { decompileLevel, type Decompiled, type GoolSource } from "./gool/decompile.ts";
 import { LEVEL_NAMES } from "./levels.ts";
 import { Atmosphere } from "./atmosphere.ts";
 import { readExe, type ExeTables } from "./exe.ts";
 import { buildMesh, STRIDE } from "./mesh.ts";
 import { entryCount, goolMap, loadingBanner, startZone } from "./nsd.ts";
 import { modelFrame, objectSprites, spriteWorlds } from "./objects.ts";
-import { entryName, loadNsf, TYPES, type Nsf } from "./nsf.ts";
+import { entryName, loadNsf, NULL_EID, TYPES, type Nsf } from "./nsf.ts";
 import { pagePreview } from "./texture.ts";
 import { Viewer } from "./viewer.ts";
 import { computedTrig, Gool } from "./vm.ts";
@@ -24,6 +25,13 @@ const detail = $("detail");
 let request = 0;
 let viewer: Viewer | null = null;
 let start: CameraPoint | null = null;
+/** The level's GOOL entries; decompiled the first time the Scripts tab shows them. */
+let scripts: {
+  sources: GoolSource[];
+  typeName: (t: number) => string | undefined;
+  known: Set<number>;
+  results: Map<string, Decompiled> | null;
+} | null = null;
 /** Tables from SCUS_949.00. Without them the world is drawn with vertex colours only. */
 let exeTables: ExeTables | null = null;
 
@@ -142,6 +150,7 @@ async function showLevel(level: LevelFiles): Promise<void> {
       detail.append(name, drawImage(pagePreview(page)));
     }
 
+    setScripts(nsf, nsd);
     const world = showWorld(level.id, nsf, nsd);
     const chunks = [...nsf.chunkTypes.values()].reduce((a, b) => a + b, 0);
     status.textContent =
@@ -182,15 +191,63 @@ for (const id of ["folder", "files"]) {
   });
 }
 
-function showTab(id: "tab3d" | "tabEntries"): void {
-  $("tab3d").setAttribute("aria-pressed", String(id === "tab3d"));
-  $("tabEntries").setAttribute("aria-pressed", String(id === "tabEntries"));
+type Tab = "tab3d" | "tabEntries" | "tabScripts";
+function showTab(id: Tab): void {
+  for (const t of ["tab3d", "tabEntries", "tabScripts"] as Tab[]) $(t).setAttribute("aria-pressed", String(id === t));
   $("view").hidden = id !== "tab3d";
   detail.hidden = id !== "tabEntries";
+  $("scripts").hidden = id !== "tabScripts";
+  if (id === "tabScripts") showScript();
+}
+
+/** Lists the level's GOOL entries in the Scripts tab (Crash first, then by name). */
+function setScripts(nsf: Nsf, nsd: Uint8Array): void {
+  const map = goolMap(nsd);
+  const sources = [...nsf.entries.values()]
+    .filter((e) => e.type === 11)
+    .map((e) => ({ name: entryName(e.eid), eid: e.eid, items: e.items }))
+    .sort((a, b) => Number(b.name === "WillC") - Number(a.name === "WillC") || a.name.localeCompare(b.name));
+  const known = new Set([...nsf.entries.keys(), ...nsf.textures.keys()].map((e) => e >>> 0));
+  scripts = { sources, typeName: (t) => (map[t] !== undefined && map[t] !== NULL_EID ? entryName(map[t]) : undefined), known, results: null };
+  const select = $<HTMLSelectElement>("scriptEntry");
+  select.replaceChildren(
+    ...sources.map((g) => {
+      const option = document.createElement("option");
+      option.value = option.textContent = g.name;
+      return option;
+    }),
+  );
+  if (!$("scripts").hidden) showScript();
+}
+
+function showScript(): void {
+  const text = $("scriptText");
+  const info = $("scriptInfo");
+  if (!scripts || !scripts.sources.length) {
+    text.textContent = scripts ? "This level has no GOOL scripts." : "Pick a level first.";
+    info.textContent = "";
+    return;
+  }
+  if (!scripts.results) {
+    const began = performance.now();
+    scripts.results = decompileLevel(scripts.sources, { typeName: scripts.typeName, knownEids: scripts.known });
+    console.log(`decompiled ${scripts.sources.length} GOOL entries in ${(performance.now() - began).toFixed(0)} ms`);
+  }
+  const name = $<HTMLSelectElement>("scriptEntry").value;
+  const r = scripts.results.get(name);
+  if (!r) return;
+  text.textContent = r.text;
+  text.scrollTop = 0;
+  const s = r.stats;
+  info.textContent = `${s.functions} entry points, ${s.instructions} instructions, ${s.gotos} gotos` +
+    (s.problems.length ? `, ${s.problems.length} problems (listed at the end)` : "") +
+    ". Decompiled from the GOOL bytecode; names ending in ? are guesses.";
 }
 
 $("tab3d").addEventListener("click", () => showTab("tab3d"));
 $("tabEntries").addEventListener("click", () => showTab("tabEntries"));
+$("tabScripts").addEventListener("click", () => showTab("tabScripts"));
+$("scriptEntry").addEventListener("change", showScript);
 $("textured").addEventListener("change", (e) => {
   if (viewer) viewer.textured = (e.target as HTMLInputElement).checked;
 });

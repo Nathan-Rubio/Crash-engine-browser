@@ -14,3 +14,5 @@ dist/
 *.WAD
 SCUS_*
 extracted/
+# decompiled GOOL scripts are derived from game data
+*.gool

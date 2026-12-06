@@ -19,6 +19,7 @@
         <div id="bar">
           <button id="tab3d" aria-pressed="true">3D view</button>
           <button id="tabEntries" aria-pressed="false">Entries</button>
+          <button id="tabScripts" aria-pressed="false">Scripts</button>
           <label><input id="textured" type="checkbox" checked /> Textures</label>
           <label><input id="effects" type="checkbox" checked /> Fog and light</label>
           <label><input id="objects" type="checkbox" checked /> Objects</label>
@@ -28,6 +29,13 @@
         </div>
         <canvas id="view"></canvas>
         <section id="detail" hidden></section>
+        <section id="scripts" hidden>
+          <div id="scriptBar">
+            <select id="scriptEntry" aria-label="GOOL entry"></select>
+            <span id="scriptInfo"></span>
+          </div>
+          <pre id="scriptText"></pre>
+        </section>
       </div>
     </main>
     <script type="module" src="/src/main.ts"></script>

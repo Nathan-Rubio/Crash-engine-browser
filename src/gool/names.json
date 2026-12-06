@@ -1,0 +1,57 @@
+{
+  "game": "Crash Bandicoot (1996, SCUS-94900)",
+  "about": "Names for the GOOL decompiler. A trailing ? marks a tentative name. Evidence is in CRASH_RE_NOTES.md (sections GOOL object variables, GOOL globals, Crash's GOOL, Event IDs).",
+  "links": ["self", "parent", "sibling", "child", "creator", "player", "collider", "sender"],
+  "vectors": ["pos", "rot", "scale", "vel", "turn", "vec5", "vec6", "vec7"],
+  "vars": {
+    "0": "self", "1": "parent", "2": "sibling", "3": "child", "4": "creator", "5": "player", "6": "collider", "7": "sender",
+    "8": "pos.x", "9": "pos.y", "10": "pos.z", "11": "rot.x", "12": "rot.y", "13": "rot.z",
+    "14": "scale.x", "15": "scale.y", "16": "scale.z", "17": "vel.x", "18": "vel.y", "19": "vel.z",
+    "20": "turn_rate", "21": "heading", "22": "target_rot.x", "23": "vec5.x", "24": "vec5.y", "25": "vec5.z",
+    "26": "status", "27": "mode", "28": "state_mask", "29": "subtype", "30": "entity_id",
+    "31": "sp", "32": "pc", "33": "fp", "34": "trans_pc", "35": "event_pc", "36": "pending_pc", "37": "result",
+    "39": "frame_updated", "40": "frame_state_entered", "41": "lock_timer", "42": "anim", "43": "anim_frame",
+    "44": "entity", "45": "path_pos", "46": "path_len", "47": "floor_y", "48": "state_flags", "49": "speed",
+    "50": "effect", "51": "effect_frame", "52": "frame_landed", "53": "landing_vel.y", "54": "sprite_angle?",
+    "55": "last_event", "57": "turn_rate.x", "59": "sound", "61": "path_max_dist", "62": "light_code"
+  },
+  "globals": {
+    "0": "levelId", "1": "screenRequest", "2": "cameraShake", "3": "focusObject", "4": "updateMaskNext",
+    "5": "checkpointCount?", "6": "hudLives", "7": "hudObj0", "9": "updateMask", "10": "altCameraArg",
+    "12": "pauseObject", "13": "hudFruitPos?", "14": "hudObj5", "15": "cameraYaw", "16": "akuAku", "17": "gameMode",
+    "18": "menuScreen?", "20": "levelProgressIndex", "24": "lives", "25": "savedMask", "26": "savedFruit",
+    "27": "savedP6", "28": "savedP8", "29": "savedP7", "30": "zoneFlags", "31": "startLives", "33": "monoSound",
+    "34": "soundVolume", "35": "musicVolume", "36": "cameraFocus", "37": "camera.x", "38": "camera.y",
+    "39": "camera.z", "40": "camera.rx", "41": "camera.ry", "42": "camera.rz", "43": "frameTicks",
+    "46": "progressReached", "49": "focusVertex", "50": "windowColour?", "51": "windowA?", "52": "windowB?",
+    "53": "windowC?", "54": "darkLightSource", "56": "focusZoomSpeed", "57": "focusTurnSpeed",
+    "58": "completionPercent", "62": "boxesBroken", "63": "collectBitsLo", "65": "levelDoneFrame",
+    "68": "debugCheats", "69": "checkpointEntity", "72": "collectBitsHi", "76": "hudObject?", "97": "gemCount",
+    "98": "keyCount", "102": "checkpoint.x", "103": "checkpoint.y", "104": "checkpoint.z", "105": "demoMode",
+    "106": "screenFade", "107": "screenFadeSpeed"
+  },
+  "events": {
+    "0": "landed_on", "1": "child_done1?", "2": "pickup", "3": "hurt", "4": "spin_hit", "6": "mask", "8": "child_done",
+    "9": "fall_death", "10": "rammed", "12": "instant_death", "14": "death14", "15": "reset", "16": "enemy_killed",
+    "17": "pickup_ack", "19": "preload", "21": "bounce", "22": "warp", "24": "kill", "25": "enemy_death",
+    "27": "ev27?", "28": "ev28?", "29": "chain_hit", "30": "crushed", "32": "scripted_walk", "34": "stop",
+    "35": "death35", "36": "pickup36", "37": "enemy_touch", "39": "mask39", "40": "mask40", "42": "fruit_pickup",
+    "44": "death44"
+  },
+  "buttons": ["L2", "R2", "L1", "R1", "Triangle", "Circle", "X", "Square", "Select", "L3", "R3", "Start"],
+  "directions": ["up", "up_right", "right", "down_right", "down", "down_left", "left", "up_left", "none", "Up", "Right", "Down", "Left"],
+  "entries": {
+    "WillC": {
+      "about": "Crash. State names are strong guesses from sounds, animations and transitions.",
+      "vars": { "0": "fruit", "1": "lives_copy", "13": "last_spin_frame", "16": "aku_level?" },
+      "states": {
+        "0": "init", "1": "idle", "2": "run", "3": "jump_running", "4": "jump_standing", "5": "airborne", "6": "bounce",
+        "7": "scripted_walk", "8": "scripted_stop", "9": "hurt_bounce", "10": "apex", "11": "fall", "12": "fall_from_event",
+        "13": "land", "14": "head_bonk", "15": "spin", "16": "air_spin", "17": "spin2", "18": "air_spin2", "19": "spin3",
+        "20": "air_spin3", "21": "mask_sequence", "22": "death_fall", "23": "death_explosion", "24": "death_crushed?",
+        "25": "death25", "26": "death_debris", "27": "death_instrument", "28": "death_particles", "29": "death_instant",
+        "30": "idle_fidget", "31": "death_enemy", "32": "warp_out", "33": "warp_frozen", "40": "warp_in", "41": "scripted_copy"
+      }
+    }
+  }
+}
