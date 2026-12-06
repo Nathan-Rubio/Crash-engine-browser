@@ -43,7 +43,6 @@ for (const id of ids.sort()) {
       const c = vm.crash()!;
       vm.tick([c.position[0], c.position[1] + 400, c.position[2] + 1000], 0, typeof buttons === "number" ? buttons : buttons(f));
       states.add(vm.crash()!.state);
-      if (f % 30 === 29) vm.spawnEntities();
     }
   };
   // the level-start warp-in (state 40) ends in idle (state 1)

@@ -9,7 +9,6 @@ const FRAME = 1 / 30; // the game runs its logic 30 times per second
 const WOBBLE_SIZE = 127;
 const WOBBLE_STEP = 10;
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-const RESPAWN_FRAMES = 30; // how often entities whose object died are spawned again
 const CHASE_HEIGHT = 500; // the chase camera looks at this point above Crash's feet (world units)
 
 // Play-mode keys → pad bits (keyboard layout codes, so they sit in the same place on any layout)
@@ -302,7 +301,6 @@ export class Viewer {
     this.timer++;
     const objects = this.level?.objects;
     if (objects) {
-      if (this.timer % RESPAWN_FRAMES === 0) objects.vm.spawnEntities();
       objects.vm.tick(this.position, this.yaw, this.buttons());
     }
     this.level?.atmosphere.tick();

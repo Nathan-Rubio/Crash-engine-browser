@@ -35,7 +35,6 @@ for (const id of ids.sort()) {
     const began = performance.now();
     let camera = [0, 0, 0];
     for (let t = 0; t < 300; t++) {
-      if (t % 30 === 0) vm.spawnEntities();
       // walk the camera over the objects so that the ones waiting for the player wake up
       const v = vm.views();
       if (v.length) camera = v[Math.floor((t / 300) * v.length)].position;

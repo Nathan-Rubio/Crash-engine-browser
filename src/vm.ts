@@ -2,8 +2,8 @@
 // (spawn, state changes, events, per-frame update, physics, entity paths). Function names are the Ghidra names.
 // World collision is in collision.ts. Left out for now: the player, solid objects, sound, the HUD and anything drawn
 // in screen space.
-import { Collision, computedWallTables } from "./collision.ts";
-import { NULL_EID, type Nsf } from "./nsf.ts";
+import { boxesTouch, Collision, computedWallTables, type Solid } from "./collision.ts";
+import { entryName, NULL_EID, type Nsf } from "./nsf.ts";
 import { BASE, Ram } from "./ram.ts";
 
 // Object fields (byte offsets). Variables start at +0x60: var i = +0x60 + 4i.
@@ -15,7 +15,7 @@ const SP = 0xdc, PC = 0xe0, FP = 0xe4, TRANS = 0xe8, EVENT = 0xec, PENDING = 0xf
 const FRAME_UPDATED = 0xfc, FRAME_ENTERED = 0x100, LOCK = 0x104, ANIM = 0x108, ANIM_FRAME = 0x10c, ENTITY = 0x110;
 const PATH_POS = 0x114, PATH_LEN = 0x118, FLOOR_Y = 0x11c, STATE_FLAGS = 0x120, SPEED = 0x124, EFFECT = 0x128;
 const FRAME_LANDED = 0x130, LANDING_VEL = 0x134, LAST_EVENT = 0x13c, TURN_X = 0x144, SOUND = 0x14c, PATH_MAX = 0x154;
-const LIGHT_CODE = 0x158;
+const LIGHT_CODE = 0x158, EFFECT_FRAME = 0x12c, INSET = 0x148;
 const OBJECT_SIZE = 0x25c, PLAYER_SIZE = 0x35c;
 // Entry: pointer to item n at +0x10 + 4n. GOOL items: 0 header, 1 code, 2 constants, 3 state map, 4 states, 5 animations.
 const ITEM0 = 0x10, ITEM1 = 0x14, ITEM2 = 0x18, ITEM3 = 0x1c, ITEM4 = 0x20, ITEM5 = 0x24;
@@ -82,6 +82,14 @@ export class Gool {
   private readonly player: number;
   private readonly zones: number[] = [];
   private currentZone = 0;
+  /** False until the first zone is entered (enterZone). */
+  private zoneReady = false;
+  // entity_spawn's crate stack: the last crate entity, the last crate object, and how far crates above drop
+  private stackEntity = 0;
+  private stackObj = 0;
+  private stackDrop = 0x19000;
+  /** g_solidObjectBoxes: boxes of the touchable objects this frame (8001EEA8), for touches, floors and walls. */
+  private readonly solids: Solid[] = [];
   private current = 0;
   private frameCount = 1;
   private gameTimer = 0;
@@ -144,22 +152,95 @@ export class Gool {
         level,
         get frameCount() { return vm.frameCount; },
         get currentZone() { return vm.currentZone; },
-        sendEvent: (target, event, arg) => void vm.sendEvent(0, target, event, 1, vm.argBuffer([arg])),
+        sendEvent: (target, event, arg, sender = 0) => void vm.sendEvent(sender, target, event, 1, vm.argBuffer([arg])),
+        solids: this.solids,
+        contact: (a, aBox, b, bBox) => vm.contact(a, aBox, b, bBox),
       },
     );
   }
 
   // ---------------------------------------------------------------------------------------------- level objects
 
-  /** Spawns every object entity of every zone that is not alive or gone (entity_spawn, all zones at once). */
+  /** Spawns the objects of the zones around the current one (done every frame by tick); returns how many. */
   spawnEntities(): number {
+    if (!this.zoneReady) this.enterZone(this.currentZone);
+    return this.spawnPending();
+  }
+
+  /** Runtime flags in the zone header (+0x2DC): 1 objects spawned, 2 spawn pending, 4 entered without staggering. */
+  private zoneFlags(zone: number): number {
+    return this.ram.r32(this.ram.r32(zone + ITEM0) + 0x2dc);
+  }
+  private setZoneFlags(zone: number, v: number): void {
+    this.ram.w32(this.ram.r32(zone + ITEM0) + 0x2dc, v);
+  }
+
+  /**
+   * The zone part of camera_set_path (80025A60): objects of zones that stop being neighbours are despawned, and new
+   * neighbours are marked for spawning. The game's current zone is the camera's; here it is Crash's.
+   */
+  private enterZone(zone: number): void {
+    if (!zone) return;
+    const old = this.zoneReady ? this.currentZone : 0;
+    if (old === zone) return;
+    const next = this.world.neighbours(zone);
+    if (old) {
+      for (const n of this.world.neighbours(old)) {
+        if (next.includes(n) || !(this.zoneFlags(n) & 1)) continue;
+        this.despawnZone(n);
+        this.setZoneFlags(n, this.zoneFlags(n) & ~3);
+      }
+    }
+    // the first zone is entered with everything in place; later ones stagger their crates (see entitySpawn)
+    const settled = !old;
+    for (const n of next) {
+      let f = this.zoneFlags(n);
+      if (!(f & 1)) {
+        this.stackEntity = this.stackObj = 0;
+        this.stackDrop = 0x19000;
+        f |= 3;
+      }
+      this.setZoneFlags(n, settled ? f | 4 : f & ~4);
+    }
+    this.currentZone = zone;
+    this.zoneReady = true;
+  }
+
+  /** zone_spawn_pending_entities (80025928): spawns the entities of every neighbour zone flagged 2. */
+  private spawnPending(): number {
     let spawned = 0;
-    for (const zone of [this.currentZone, ...this.zones.filter((z) => z !== this.currentZone)]) {
-      const h = this.ram.r32(zone + ITEM0);
-      const count = this.ram.r32(h + 0x20c);
+    for (const zone of this.world.neighbours(this.currentZone)) {
+      if (!(this.zoneFlags(zone) & 2)) continue;
+      const count = this.ram.r32(this.ram.r32(zone + ITEM0) + 0x20c);
       for (let i = 0; i < count; i++) if (this.entitySpawn(zone, i) < OK) spawned++;
+      this.setZoneFlags(zone, this.zoneFlags(zone) & ~2);
     }
     return spawned;
+  }
+
+  /**
+   * zone_despawn_objects (8001D200 with 8001D11C): every object of the zone gets event 0x1A00 and is killed, unless it
+   * is kept (mode 0x1000000, state flags 0x40000) or moved to another zone in its handler.
+   */
+  private despawnZone(zone: number): void {
+    const ram = this.ram;
+    const found: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      for (let o = this.first(this.lists[i]); o; o = ram.r32(o + SIBLING)) this.postorder(o, (x) => found.push(x));
+    }
+    for (const o of found) {
+      if (ram.r32(o + TAG) !== 1 || ram.r32(o + ZONE) !== zone) continue;
+      if (ram.r32(o + MODE) & 0x1000000 || ram.r32(o + STATE_FLAGS) & 0x40000) continue;
+      this.sendEvent(0, o, 0x1a00, 0, 0);
+      if (ram.r32(o + ZONE) === zone) this.kill(o, false);
+    }
+  }
+
+  /** The zone holding p (Crash's or the camera's), starting from the current zone's neighbours. */
+  private zoneHolding(p: number[]): number {
+    const near = this.world.zoneAt(this.currentZone, p);
+    if (near) return near;
+    return this.zones.find((z) => this.world.contains(z, p)) ?? 0;
   }
 
   private entitySpawn(zone: number, index: number): number {
@@ -173,8 +254,24 @@ export class Gool {
     // Crash (type 0, IDs 1-4, or the riding types 0x2C/0x30 subtype 0) takes the player object, once
     const isCrash = type === 0 || (id !== 0 && id < 5) || ((type === 0x2c || type === 0x30) && subtype === 0);
     if (isCrash && this.crashAlive) return -0xe;
+    // Crates (type 0x22) stacked straight above the previous crate entity sit on it; every gone crate below drops
+    // the ones above by a crate height (0x19000).
+    let below = 0;
+    if (type === 0x22) {
+      const prev = this.stackEntity;
+      const d = (o: number, add = 0) => Math.abs(ram.s16(entity + o) - (ram.s16(prev + o) + add));
+      if (!prev || d(0x14) > 9 || d(0x18) > 9 || d(0x16, 100) > 9) {
+        this.stackDrop = 0x19000;
+        this.stackObj = 0;
+      }
+      below = this.stackObj;
+      this.stackEntity = entity;
+    }
     const flags = this.entityFlags + 4 * (id & 0xfff);
-    if (ram.r32(flags) & 3) return -0xe;
+    if (ram.r32(flags) & 3) {
+      if (type === 0x22) this.stackDrop += 0x19000;
+      return -0xe;
+    }
     const obj = isCrash ? this.player : this.freeObject(false);
     if (!obj) return -0x16;
     ram.w32(entity, zone); // the game keeps the entity's zone in its first word (entity_path_eval reads it)
@@ -206,6 +303,20 @@ export class Gool {
     for (let a = 0; a < 3; a++) ram.w32(obj + POS + 4 * a, p[a]);
     const item0 = ram.r32(ram.r32(obj + ENTRY) + ITEM0);
     if (ram.r32(item0 + 4) === 0x300) this.link(obj, this.lists[4]);
+    if (ram.r32(item0) === 0x22) {
+      // crates: vel.x links the crate below, vel.y the one above
+      ram.w32(obj + VEL, below);
+      ram.w32(obj + VEL + 4, 0);
+      if (below) ram.w32(below + VEL + 4, obj);
+      ram.w32(obj + POS + 4, ram.r32(obj + POS + 4) + 0x19000 - this.stackDrop);
+      this.stackObj = obj;
+      if (!(this.zoneFlags(zone) & 4)) {
+        // crates of a zone entered later start a few frames apart
+        const wait = ((ram.r32(obj + POS + 8) >> 4) ^ ram.r32(obj + POS)) & 7;
+        ram.w32(obj + LOCK, wait);
+        if (wait) ram.w32(obj + MODE, ram.r32(obj + MODE) | 0x10000000);
+      }
+    }
     return obj;
   }
 
@@ -258,9 +369,14 @@ export class Gool {
       for (let a = 0; a < 3; a++) ram.w32(this.player + POS + 4 * a, Math.round(camera[a] * 256));
       ram.w32(this.player + FRAME_UPDATED, this.frameCount);
     }
+    // objects live in the zones around Crash (or the camera, before he exists)
+    const at = this.crashAlive ? ram.r32(this.player + ZONE) : this.zoneHolding(camera.map((v) => Math.round(v * 256)));
+    if (!this.zoneReady) this.enterZone(this.currentZone);
+    if (at) this.enterZone(at);
+    this.spawnPending();
+    // gool_update_all (8001D5EC)
+    this.solids.length = 0;
     for (let i = 0; i < 8; i++) this.listForeach(this.lists[i], (o) => this.objectUpdate(o));
-    // the game's current zone is Crash's (zone_update tracks him)
-    if (this.crashAlive && ram.r32(this.player + ZONE)) this.currentZone = ram.r32(this.player + ZONE);
     this.frameCount++;
     this.gameTimer++;
   }
@@ -276,6 +392,69 @@ export class Gool {
       state: ram.r32(o + STATE),
       grounded: (ram.r32(o + FLAGS) & 1) !== 0,
     };
+  }
+
+  /** Live objects, for tests and tools: address, entry name, state, subtype and position (world units). */
+  objects(): { id: number; entry: string; state: number; subtype: number; position: number[] }[] {
+    const ram = this.ram;
+    const out: { id: number; entry: string; state: number; subtype: number; position: number[] }[] = [];
+    for (let i = 0; i < 8; i++) {
+      this.treeFind(this.lists[i], (o) => {
+        if (ram.r32(o + TAG) === 1 && ram.r32(o + ENTRY) && o !== this.player) {
+          out.push({
+            id: o,
+            entry: entryName(ram.r32(ram.r32(o + ENTRY) + 4)),
+            state: ram.r32(o + STATE),
+            subtype: ram.r32(o + SUBTYPE),
+            position: this.vec(o + POS).map((v) => v / 256),
+          });
+        }
+        return 0;
+      });
+    }
+    return out;
+  }
+
+  /** Object entities of every zone, for tests and tools: GOOL entry name, subtype and first path point (world units). */
+  entities(): { entry: string; subtype: number; position: number[] }[] {
+    const ram = this.ram;
+    const out: { entry: string; subtype: number; position: number[] }[] = [];
+    for (const zone of this.zones) {
+      const h = ram.r32(zone + ITEM0);
+      const box = ram.r32(zone + ITEM1);
+      const shift = ram.r32(zone + 8) === 7 ? 2 : 0;
+      for (let i = 0; i < ram.r32(h + 0x20c); i++) {
+        const entity = ram.r32(zone + ITEM0 + 4 * (i + ram.r32(h + 0x204) + ram.r32(h + 0x208)));
+        if (!entity || ram.u8at(entity + 6) !== 3) continue;
+        const eid = ram.r32(this.header + 0x14 + 4 * ram.u8at(entity + 0x12));
+        out.push({
+          entry: eid === NULL_EID ? "?" : entryName(eid),
+          subtype: ram.u8at(entity + 0x13),
+          position: [0, 1, 2].map((a) => (ram.s16(entity + 0x14 + 2 * a) << shift) + ram.r32(box + 4 * a)),
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Is this object still alive? */
+  alive(id: number): boolean {
+    return this.ram.r32(id + TAG) === 1;
+  }
+
+  /** g[n], the game's globals. */
+  global(n: number): number {
+    return this.ram.r32(this.globals + 4 * n);
+  }
+
+  /** Puts Crash at p (world units) with no speed, in the zone holding p. */
+  placeCrash(p: number[]): void {
+    if (!this.crashAlive) return;
+    const q = p.map((v) => Math.round(v * 256));
+    this.setVec(this.player + POS, q);
+    this.setVec(this.player + VEL, [0, 0, 0]);
+    const zone = this.zoneHolding(q) || this.zones.find((z) => this.world.contains(z, q)) || 0;
+    if (zone) this.ram.w32(this.player + ZONE, zone);
   }
 
   /**
@@ -539,6 +718,8 @@ export class Gool {
         return OK;
       }
       ram.w32(obj + FRAME_UPDATED, this.frameCount);
+      // touchable objects updated after Crash put their box in the table now, and test it against him
+      if (mode & 0x10 && ram.r32(this.player + FRAME_UPDATED) === this.frameCount) this.touch(obj);
       const trans = ram.r32(obj + TRANS);
       if (trans) {
         const sp = ram.r32(obj + SP);
@@ -557,6 +738,7 @@ export class Gool {
         const r = this.interpret(obj, 4, null);
         if (r > OK) return r;
       }
+      this.effect(obj);
       this.physics(obj);
       ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) & ~0x20);
       return OK;
@@ -1167,7 +1349,11 @@ export class Gool {
       const f = this.modelFrame(record, ram.r32(obj + ANIM_FRAME) >>> 8);
       if (!f || f.length < 0x2c) return;
       const dv = new DataView(f.buffer, f.byteOffset, f.byteLength);
-      for (let i = 0; i < 6; i++) ram.w32(obj + BOX + 4 * i, Math.imul(dv.getInt32(0x14 + 4 * i, true) >> 8, s[i]) >> 4);
+      // Crash's box also moves with the frame's offset (+0x2C), so it follows him through his animations
+      const shift = (i: number) => (obj === this.player && f.length >= 0x38 ? dv.getInt32(0x2c + 4 * (i % 3), true) : 0);
+      for (let i = 0; i < 6; i++) {
+        ram.w32(obj + BOX + 4 * i, Math.imul((dv.getInt32(0x14 + 4 * i, true) + shift(i)) >> 8, s[i]) >> 4);
+      }
     } else {
       for (let i = 0; i < 3; i++) {
         const h = Math.imul(i ? scale[i] : sx, 200) >> 4;
@@ -1438,6 +1624,91 @@ export class Gool {
     if (mode & 0x20) {
       const vy = ram.r32(obj + VEL + 4) - Math.min(this.dt, 0x66) * 4000;
       ram.w32(obj + VEL + 4, Math.max(vy, -0x2ee000));
+    }
+    // touchable objects updated before Crash put their box in the table for his movement to find
+    const now = ram.r32(obj + MODE);
+    if (now & 0x10 && ram.r32(this.player + FRAME_UPDATED) !== ram.r32(obj + FRAME_UPDATED) && !this.far(obj)) {
+      this.touch(obj);
+    }
+  }
+
+  /**
+   * FUN_8001EEA8: adds the object's world box to the frame's table (the model box turned to the nearest quarter of
+   * its heading) and, if Crash already moved this frame, tests it against his box.
+   */
+  private touch(obj: number): void {
+    const ram = this.ram;
+    if (ram.r32(obj + FLAGS) & 0x8000) {
+      this.updateBox(obj);
+      ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) & ~0x8000);
+    }
+    const b = (i: number) => ram.r32(obj + BOX + 4 * i);
+    const pos = this.vec(obj + POS);
+    let box: number[];
+    const record = ram.r32(obj + ANIM);
+    const frame = record && ram.u8at(record) === 1 ? this.modelFrame(record, ram.r32(obj + ANIM_FRAME) >>> 8) : null;
+    if (frame && frame.length >= 0x38) {
+      const dv = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+      const offset = [0, 1, 2].map((a) => dv.getInt32(0x2c + 4 * a, true));
+      const yaw = ram.r32(obj + ROT + 4) & 0xfff;
+      const c =
+        yaw === 0 && ram.r32(obj + SCALE) === 0x1000
+          ? pos.map((v, a) => v + offset[a])
+          : this.localPoint(offset, pos, this.vec(obj + ROT), this.vec(obj + SCALE));
+      if (yaw >= 0x200 && yaw <= 0xe00) {
+        if (yaw < 0x600) box = [c[0] + b(2), c[1] + b(1), c[2] - b(3), c[0] + b(5), c[1] + b(4), c[2] - b(0)];
+        else if (yaw < 0xa00) box = [c[0] + b(0), c[1] + b(1), c[2] - b(5), c[0] + b(3), c[1] + b(4), c[2] - b(2)];
+        else box = [c[0] - b(5), c[1] + b(1), c[2] + b(0), c[0] - b(2), c[1] + b(4), c[2] + b(3)];
+      } else box = [0, 1, 2, 3, 4, 5].map((i) => c[i % 3] + b(i));
+    } else box = [0, 1, 2, 3, 4, 5].map((i) => pos[i % 3] + b(i));
+    this.solids.push({ box, obj });
+    if (!this.crashAlive || ram.r32(this.player + FRAME_UPDATED) !== ram.r32(obj + FRAME_UPDATED)) return;
+    const crash = this.box(this.player);
+    if (boxesTouch(crash, box)) this.contact(obj, box, this.player, crash);
+    else ram.w32(obj + COLLIDER, 0);
+  }
+
+  /**
+   * FUN_80024AD4: a and b touch. Each becomes the other's collider (vars v6), unless a already touches something
+   * nearer; an object with an inset (+0x148) gets flag 0x1000 when the other box reaches its inner box.
+   */
+  private contact(a: number, aBox: number[], b: number, bBox: number[]): void {
+    const ram = this.ram;
+    const c = ram.r32(a + COLLIDER);
+    if (c && c !== b) {
+      if (ram.r32(b + STATE_FLAGS) & 0x800) {
+        ram.w32(b + COLLIDER, a);
+        return;
+      }
+      const near = this.distance(this.vec(a + POS), this.vec(c + POS));
+      if (near <= this.distance(this.vec(a + POS), this.vec(b + POS)) && !(ram.r32(c + STATE_FLAGS) & 0x800)) return;
+    }
+    ram.w32(a + COLLIDER, b);
+    ram.w32(b + COLLIDER, a);
+    const inner = (box: number[], d: number) => [box[0] + d, box[1], box[2] + d, box[3] - d, box[4], box[5] - d];
+    const ia = ram.r32(a + INSET), ib = ram.r32(b + INSET);
+    if (ia && boxesTouch(inner(aBox, ia), bBox)) ram.w32(a + FLAGS, ram.r32(a + FLAGS) | 0x1000);
+    if (ib && boxesTouch(inner(bBox, ib), aBox)) ram.w32(b + FLAGS, ram.r32(b + FLAGS) | 0x1000);
+  }
+
+  /**
+   * gool_object_effect (8001EB28) without the colours: effects 3, 4 and 5 run out after 0x1C4, 0x3C and 0x25A frames;
+   * 6 and 7 give the pad back after 16 frames (7 also on landing); while effect 4 lasts, enemies touched get 0xA00.
+   */
+  private effect(obj: number): void {
+    const ram = this.ram;
+    const effect = ram.r32(obj + EFFECT);
+    const age = (this.frameCount - ram.r32(obj + EFFECT_FRAME)) >>> 0;
+    if (effect === 6 || effect === 7) {
+      if (age < 0x10 && (effect === 6 || !(ram.r32(obj + FLAGS) & 1))) return;
+      ram.w32(obj + EFFECT, 0);
+      ram.w32(obj + MODE, ram.r32(obj + MODE) | 0x80);
+    } else if ((effect === 3 && age >= 0x1c4) || (effect === 4 && age > 0x3c) || (effect === 5 && age > 0x25a)) {
+      ram.w32(obj + EFFECT, 0);
+    } else if (effect === 4) {
+      const c = ram.r32(obj + COLLIDER);
+      const cat = c ? ram.r32(ram.r32(ram.r32(c + ENTRY) + ITEM0) + 4) : 0;
+      if (cat === 0x300) this.sendEvent(obj, c, 0xa00, 1, this.argBuffer([0]));
     }
   }
 

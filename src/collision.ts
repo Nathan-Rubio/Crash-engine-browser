@@ -1,12 +1,14 @@
 // World collision: a port of the game's zone octree code (move_with_collision 8002BE8C and the routines under it,
 // plus the two queries GOOL opcode 0x8E makes). Coordinates are engine units (world units x 256), like object
-// positions. Solid objects (crates to stand on, walls made of objects) are not handled yet.
+// positions. Objects take part through the frame's box table (Solid): solid ones are floors, walls and ceilings, and
+// any box the moving object reaches is a touch (host.contact).
 import type { Ram } from "./ram.ts";
 
 const NONE = -999999999; // the game's "nothing found"
 const ITEM0 = 0x10, ITEM1 = 0x14;
 const BOX = 0x08, ZONE = 0x28, POS = 0x80, VEL = 0xa4, FLAGS = 0xc8, STATE_MASK = 0xd0, COLLIDER = 0x78, ENTRY = 0x20;
 const EFFECT = 0x128, FRAME_LANDED = 0x130, LANDING_VEL = 0x134, LAST_EVENT = 0x13c;
+const MODE = 0xcc, STATE_FLAGS = 0x120, FRAME_UPDATED = 0xfc, INSET = 0x148;
 
 const HALF_WIDTH = 0x9600; // the object box used to look for collision data
 const HEIGHT = 0x29900; // object height for floors, walls and ceilings
@@ -42,13 +44,27 @@ interface Leaf {
   x1: number; y1: number; z1: number;
 }
 
+/** A touchable object's world box this frame: [min x, y, z, max x, y, z]. */
+export interface Solid {
+  box: number[];
+  obj: number;
+}
+
 /** What collision needs from the interpreter. */
 export interface CollisionHost {
   level: number;
   frameCount: number;
   currentZone: number;
-  sendEvent(target: number, event: number, arg: number): void;
+  sendEvent(target: number, event: number, arg: number, sender?: number): void;
+  /** g_solidObjectBoxes for this frame. */
+  solids: Solid[];
+  /** FUN_80024AD4: a and b touch (sets their collider links). */
+  contact(a: number, aBox: number[], b: number, bBox: number[]): void;
 }
+
+/** FUN_80026CA8: do boxes a and b ([min xyz, max xyz]) overlap? */
+export const boxesTouch = (a: number[], b: number[]) =>
+  a[1] <= b[4] && b[1] < a[4] && b[0] < a[3] && b[2] < a[5] && a[0] <= b[3] && a[2] <= b[5];
 
 const cls = (v: number) => (v & 0xe) >> 1;
 const code = (v: number) => (v & 0x3f0) >> 4;
@@ -84,7 +100,7 @@ export class Collision {
     return this.ram.r32(zone + ITEM0);
   }
 
-  private neighbours(zone: number): number[] {
+  neighbours(zone: number): number[] {
     const h = this.header(zone);
     const out: number[] = [];
     const n = this.ram.r32(h + 0x210);
@@ -99,6 +115,11 @@ export class Collision {
   private zoneBox(zone: number): number[] {
     const c = this.ram.r32(zone + ITEM1);
     return [0, 4, 8, 12, 16, 20].map((o) => this.ram.r32(c + o) << 8);
+  }
+
+  /** Is p inside the zone's box? */
+  contains(zone: number, p: number[]): boolean {
+    return this.inZone(zone, p);
   }
 
   private inZone(zone: number, p: number[]): boolean {
@@ -224,6 +245,123 @@ export class Collision {
     return [groundN ? idiv(groundSum, groundN) : NONE, solidN ? idiv(solidSum, solidN) : NONE];
   }
 
+  // ------------------------------------------------------------------------------------------- objects
+
+  private category(obj: number): number {
+    return this.ram.r32(this.ram.r32(this.ram.r32(obj + ENTRY) + ITEM0) + 4);
+  }
+
+  /**
+   * Is `o` solid for the moving object? Enemies (category 0x300) are not while the mover is in a special state
+   * (state flags 0x10) or has effect 5, unless their state mask has 0x1012 and their state flags lack 0x10020.
+   */
+  private solidFor(mover: number, o: number): boolean {
+    const ram = this.ram;
+    if (!(ram.r32(mover + STATE_FLAGS) & 0x10) && ram.r32(mover + EFFECT) !== 5) return true;
+    if (this.category(o) !== 0x300) return true;
+    return (ram.r32(o + STATE_MASK) & 0x1012) !== 0 && (ram.r32(o + STATE_FLAGS) & 0x10020) === 0;
+  }
+
+  /**
+   * collision_object_floor (8002C660): the highest top + 1 of the solid objects (mode 0x20000) under cand, within
+   * the step height (unless mode 0x400000); the highest box reached becomes a touch either way.
+   */
+  private objectFloor(obj: number, cur: number[], cand: number[]): number {
+    const solids = this.host.solids;
+    if (!solids.length) return NONE;
+    let limit = cand[1] + 0xf424;
+    if (cur[1] - cand[1] > 0) limit += cur[1] - cand[1];
+    const r = [cand[0] - 0x4b00, cand[1], cand[2] - 0x4b00, cand[0] + 0x4b00, cand[1] + HEIGHT, cand[2] + 0x4b00];
+    let best = NONE;
+    let hit: Solid | null = null;
+    for (const s of solids) {
+      const top = s.box[4];
+      const mode = this.ram.r32(s.obj + MODE);
+      if (top > limit && !(mode & 0x400000)) continue;
+      if (best >= top || !boxesTouch(r, s.box)) continue;
+      if (mode & 0x20000 && this.solidFor(obj, s.obj)) best = top + 1;
+      hit = s;
+    }
+    if (hit) this.host.contact(obj, r, hit.obj, hit.box);
+    return best;
+  }
+
+  /**
+   * FUN_8002D8B8: walls made of objects (mode 0x10000) go into the wall map as boxes, plus their outline widened by
+   * the footprint on the normal pass; on the normal pass every box the mover reaches is also a touch.
+   */
+  private objectWalls(cur: number[], obj: number, normal: boolean): void {
+    const ram = this.ram;
+    const solids = this.host.solids;
+    if (!solids.length) return;
+    const walls = !(this.zoneFlags(this.zoneOf(obj)) & 0x100000);
+    const collider = ram.r32(obj + COLLIDER);
+    const b = [0, 1, 2, 3, 4, 5].map((i) => (i === 1 || i === 4 ? cur[1] : cur[i % 3]) + ram.r32(obj + BOX + 4 * i));
+    const wide = [b[0] - 0x6400, b[1], b[2] - 0x6400, b[3] + 0x6400, b[4], b[5] + 0x6400];
+    const cell = (v: number) => Math.trunc(imul(v, 4) / 0x2000);
+    for (let i = solids.length - 1; i >= 0; i--) {
+      const { box: s, obj: o } = solids[i];
+      if (o === collider && normal && b[1] >= s[4]) continue; // standing on it
+      if (!boxesTouch(wide, s)) continue;
+      const inset = ram.r32(o + INSET);
+      if (walls && ram.r32(o + MODE) & 0x10000 && this.solidFor(obj, o) && b[1] <= s[4] && s[1] < b[4]) {
+        let skip = false;
+        if (ram.r32(ram.r32(ram.r32(o + ENTRY) + ITEM0)) === 0xb) {
+          const dx = (cur[0] - ram.r32(o + POS)) >> 8, dz = (cur[2] - ram.r32(o + POS + 8)) >> 8;
+          skip = Math.floor(Math.sqrt(dx * dx + dz * dz)) << 8 <= 0x19000;
+        }
+        if (!skip) {
+          const xa = cell(s[0] + inset - cur[0]), xb = cell(s[3] - inset - cur[0]);
+          const za = cell(s[2] + inset - cur[2]), zb = cell(s[5] - inset - cur[2]);
+          this.stampBox(true, xa, xb, za, zb);
+          if (!normal) continue;
+          const at = (x: number, z: number) => Math.abs(x) < 32 && Math.abs(z) < 32 && this.stamp(x, z);
+          for (let x = xa; x < xb; x += 8) at(x, za);
+          for (let z = za; z < zb; z += 8) at(xb, z);
+          for (let x = xb; x > xa; x -= 8) at(x, zb);
+          for (let z = zb; z > za; z -= 8) at(xa, z);
+        }
+      }
+      if (normal && boxesTouch(b, s)) this.host.contact(obj, b, o, s);
+    }
+  }
+
+  /** Sets (or clears) the cells of a box, in cells relative to the object, in the wall map. */
+  private stampBox(set: boolean, xa: number, xb: number, za: number, zb: number): void {
+    let mask = 0xffffffff;
+    if (xb + 16 < 32) {
+      if (xb + 16 <= 0) return;
+      mask = (0xffffffff << (32 - (xb + 16))) >>> 0;
+    }
+    const left = xa + 15;
+    if (left >= 32) return;
+    if (left >= 0) mask = (mask & ~((0x80000000 >> left) >>> 0)) >>> 0;
+    if (!mask) return;
+    for (let row = Math.max(0, za + 16); row < Math.min(32, zb + 16); row++) {
+      this.wallMap[row] = set ? this.wallMap[row] | mask : this.wallMap[row] & ~mask;
+    }
+  }
+
+  /**
+   * The object part of FUN_8002CD9C: the lowest bottom of the objects with mode 0x8000000 over cand's head. A hit
+   * object gets flag 0x80 and event 0x1700 (how crates break from below); returns the bottom or NONE.
+   */
+  private objectCeiling(obj: number, cand: number[], world: number): number {
+    const ram = this.ram;
+    const r = [cand[0] - 0x4b00, cand[1] + 0x1f2c0, cand[2] - 0x4b00, cand[0] + 0x4b00, cand[1] + HEIGHT, cand[2] + 0x4b00];
+    let low = NONE;
+    let hit = 0;
+    for (const s of this.host.solids) {
+      if (!(ram.r32(s.obj + MODE) & 0x8000000) || !boxesTouch(r, s.box)) continue;
+      hit = s.obj;
+      low = low === NONE ? s.box[1] : Math.min(low, s.box[1]);
+    }
+    if (low === NONE || (world !== NONE && low >= world)) return NONE;
+    ram.w32(hit + FLAGS, ram.r32(hit + FLAGS) | 0x80);
+    this.host.sendEvent(hit, 0x1700, 0x6400, obj);
+    return low;
+  }
+
   /** collision_floor_step (8002C8EC): sets cand.y on the floor and the ground flags; returns the floor or NONE. */
   private floorStep(obj: number, cur: number[], cand: number[]): number {
     const ram = this.ram;
@@ -231,18 +369,32 @@ export class Collision {
     let limit = cand[1] + this.stepHeight;
     if (cur[1] - cand[1] > 0) limit += cur[1] - cand[1];
     const q = [cand[0] - 0x640, cand[1], cand[2] - 0x640, cand[0] + 0x640, cand[1] + HEIGHT, cand[2] + 0x640];
-    const [ground, solid] = this.scanFloor(obj, q, limit);
+    const [ground, cells] = this.scanFloor(obj, q, limit);
+    // solid objects come first; standing on one gives 0x200000 (and 0x4000 on the first frames)
+    let solid = cells;
+    let status = 0x40001;
+    let extra = 0;
+    const top = this.objectFloor(obj, cur, cand);
+    if (top !== NONE) {
+      solid = top;
+      status = 1;
+      const on = ram.r32(obj + COLLIDER);
+      if (on) {
+        if (ram.r32(on + MODE) & 0x400000) extra = 0x19000;
+        if ((ram.r32(obj + FRAME_UPDATED) - ram.r32(obj + FRAME_LANDED)) >>> 0 > 3) status = 0x4001;
+      }
+      status |= 0x200000;
+    }
     const vy = ram.r32(obj + VEL + 4);
     if ((solid === NONE && ground === NONE) || vy > 0) {
       if (vy > 0) ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) & 0xffdbbffe);
       return NONE;
     }
     // ground cells (class 0) never lift the object; step and solid cells lift it by up to the step height
-    let status = 0x40001;
     let floor = solid;
     if (solid === NONE) { status = 1; floor = ground; }
     const objY = ram.r32(obj + POS + 4);
-    const highest = solid === NONE ? objY : objY + this.stepHeight;
+    const highest = solid === NONE ? objY : objY + this.stepHeight + extra;
     const y = highest < floor + 1 ? objY : floor + 1;
     cand[1] = y;
     if (vy < 0) {
@@ -283,16 +435,18 @@ export class Collision {
     }
   }
 
-  /** collision_walls_step (8002DF50). */
+  /** collision_walls_step (8002DF50): world walls (unless zone flag 0x100000), then objects. */
   private wallsStep(cur: number[], obj: number): void {
-    if (this.zoneFlags(this.zoneOf(obj)) & 0x100000) return;
-    const ram = this.ram;
-    this.wallMap.fill(0);
-    this.visited.fill(0);
-    const effect = ram.r32(obj + EFFECT);
-    const invincible = (effect >= 2 && effect <= 4) || (ram.r32(obj + STATE_MASK) & 2) !== 0;
-    const y = ram.r32(obj + POS + 4);
-    this.buildWallMap(invincible, y + this.stepHeight, y + FEET, cur[1] + HEIGHT, cur[0], cur[2]);
+    if (!(this.zoneFlags(this.zoneOf(obj)) & 0x100000)) {
+      const ram = this.ram;
+      this.wallMap.fill(0);
+      this.visited.fill(0);
+      const effect = ram.r32(obj + EFFECT);
+      const invincible = (effect >= 2 && effect <= 4) || (ram.r32(obj + STATE_MASK) & 2) !== 0;
+      const y = ram.r32(obj + POS + 4);
+      this.buildWallMap(invincible, y + this.stepHeight, y + FEET, cur[1] + HEIGHT, cur[0], cur[2]);
+    }
+    this.objectWalls(cur, obj, true);
   }
 
   private free(x: number, z: number): boolean {
@@ -311,18 +465,7 @@ export class Collision {
       count++;
       const xa = Math.trunc((l.x0 - p[0]) / CELL), xb = Math.trunc((l.x1 - p[0]) / CELL);
       const za = Math.trunc((l.z0 - p[2]) / CELL), zb = Math.trunc((l.z1 - p[2]) / CELL);
-      let mask = 0xffffffff;
-      if (xb + 16 < 32) {
-        if (xb + 16 <= 0) continue;
-        mask = (0xffffffff << (32 - (xb + 16))) >>> 0;
-      }
-      const left = xa + 15;
-      if (left >= 32) continue;
-      if (left >= 0) mask = (mask & ~((0x80000000 >> left) >>> 0)) >>> 0;
-      if (!mask) continue;
-      for (let row = Math.max(0, za + 16); row < Math.min(32, zb + 16); row++) {
-        this.wallMap[row] = set ? this.wallMap[row] | mask : this.wallMap[row] & ~mask;
-      }
+      this.stampBox(set, xa, xb, za, zb);
     }
     return count;
   }
@@ -347,6 +490,7 @@ export class Collision {
     }
     if (depth < 0x100 && !riding && this.wallMapAdd(false, 0, cur)) {
       this.wallMapAdd(true, 1, cur);
+      this.objectWalls(cur, obj, false);
       return this.resolveWalls(cur, tx, tz, obj, 0x100);
     }
     ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) | 0x100000);
@@ -415,7 +559,9 @@ export class Collision {
     cand[0] = r ? (r[0] - 16) * CELL + cur[0] : cur[0];
     cand[2] = r ? (r[1] - 16) * CELL + cur[2] : cur[2];
     if ((tx !== 16 || tz !== 16) && r && r[0] === tx && r[1] === tz) ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) | 0x100);
-    const c = this.ceiling(obj, cand);
+    const world = this.ceiling(obj, cand);
+    const above = this.objectCeiling(obj, cand, world);
+    const c = above === NONE ? world : above;
     if (c !== NONE && c - 1 < cand[1] + HEIGHT) {
       if (cur[1] < c - 0x29901) cand[1] = c - 0x29901;
       ram.w32(obj + FLAGS, ram.r32(obj + FLAGS) | 0x80);
@@ -463,19 +609,35 @@ export class Collision {
    */
   groundBelow(obj: number, p: number[]): number {
     const zone = this.zoneOf(obj);
+    const [px, py, pz] = p;
+    let leaf = 0;
     for (let guard = 0; guard < 256; guard++) {
       const z = this.zoneAt(zone, p);
-      if (!z) return 0;
+      if (!z) break;
       const c = this.ram.r32(z + ITEM1);
-      const [leaf, box] = this.leafAt(c, this.ram.u16(c + 0x1c), 0, this.zoneBox(z), p);
-      const empty = leaf === 0 || (leaf & 0xe) === 6 || (leaf & 0x3f0) === 0xb0 || (leaf & 0xe) === 8;
+      const [v, box] = this.leafAt(c, this.ram.u16(c + 0x1c), 0, this.zoneBox(z), p);
+      const empty = v === 0 || (v & 0xe) === 6 || (v & 0x3f0) === 0xb0 || (v & 0xe) === 8;
       if (!empty) {
         p[1] = box[1] + box[4];
-        return leaf;
+        leaf = v;
+        break;
       }
       p[1] = box[1] - 1;
     }
-    return 0;
+    // solid objects (mode 0x20000) within 20000 sideways: one holding p, else the highest top below the start
+    let best = NONE, under = 0;
+    for (const { box: s, obj: o } of this.host.solids) {
+      if (!(this.ram.r32(o + MODE) & 0x20000)) continue;
+      if (px < s[0] - 20000 || px > s[3] + 20000 || pz < s[2] - 20000 || pz > s[5] + 20000) continue;
+      if (p[1] <= s[4] && s[1] <= p[1]) {
+        p[1] = s[4];
+        return o;
+      }
+      if (best < s[4] && s[4] <= py) { best = s[4]; under = o; }
+    }
+    if (!under || (leaf && best < p[1])) return leaf;
+    p[1] = best;
+    return under;
   }
 
   /** FUN_8002832C: the leaf holding p (upper half when p >= the middle). */

@@ -45,10 +45,10 @@ decompile cleanly.
 | `src/exe.ts` | tables read from SCUS_949.00 (UV templates, light flicker) |
 | `src/atmosphere.ts` | per-level light animation |
 | `src/ram.ts` | flat PS1-style memory: entries copied in at 0x80000000+ with the game's loaded layout |
-| `src/vm.ts` | GOOL interpreter ported from the game: spawning, states, events, bytecode, animation, physics, Crash's pad input and run physics |
+| `src/vm.ts` | GOOL interpreter ported from the game: per-zone spawning (crate stacks included), states, events, bytecode, animation, physics, touch tests between Crash and objects, Crash's pad input and run physics |
 | `src/gool/decompile.ts` | GOOL decompiler: lifts bytecode into expressions, builds control flow, structures it and prints pseudo-code |
 | `src/gool/names.json` | names the decompiler uses for variables, globals, events, buttons and per-entry states |
-| `src/collision.ts` | world collision ported from the game: zone octrees, floor/wall/ceiling steps, ray and ground queries |
+| `src/collision.ts` | collision ported from the game: zone octrees, floor/wall/ceiling steps, solid objects (crates to stand on, object walls, crates hit from below), ray and ground queries |
 | `src/model.ts` | SVTX/CVTX frame + TGEO model to world-style geometry |
 | `src/objects.ts` | turns running objects into model matrices and camera-facing sprites |
 | `src/mesh.ts` | world geometry to GPU vertices |
@@ -60,8 +60,9 @@ decompile cleanly.
 | `test/dump.ts` | prints a digest of every entry, to compare with the Python tools |
 | `test/vm.ts` | runs the interpreter on every level without a browser: `node test/vm.ts <extracted folder> [level ids]` |
 | `test/collision.ts` | drops and walks a probe at Crash's start in every level: `node test/collision.ts <extracted folder> [level ids]` |
+| `test/touch.ts` | Crash against crates (landing, spinning) and fruit in every level: `node test/touch.ts <extracted folder> [level ids]` |
 | `test/player.ts` | plays Crash in every level (jump, run, spin) with a scripted pad: `node test/player.ts <extracted folder> [level ids]` |
 
 ## Next
 
-Solid objects and touch tests (crates to stand on and break, fruit, enemies), the game's camera paths, HUD, sound, the game's model lighting, SLST draw order.
+The game's camera paths, HUD, respawning at checkpoints, sound, the game's model lighting, SLST draw order.
