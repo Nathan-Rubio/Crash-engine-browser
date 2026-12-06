@@ -12,16 +12,18 @@ locally in the browser; nothing is uploaded.
 
 Open the address it prints, choose your `extracted` folder and pick a level.
 
-Click the view to play: arrows or WASD move Crash, Space or K jumps, J, Shift or L spins. A gamepad works too
-(standard mapping, left stick or d-pad). The camera menu (or C, which cycles) picks the view: **Game camera** (the
+Click the view to play: arrows or WASD move Crash, Space or K jumps, J, Shift or L spins, Enter (Start) pauses and
+Backspace (Select) on the pause screen quits to the map. A gamepad works too (standard mapping, left stick or d-pad). The camera menu (or C, which cycles) picks the view: **Game camera** (the
 default) follows the level's own camera paths with the game's field of view; **Orbit camera** is a chase camera you turn
 by dragging (or with the right stick) and zoom with the wheel; **Free camera** flies around the level (WASD, Q/E,
 Shift faster) while Crash waits until you switch back. The view is always 4:3, the PS1 screen's shape, with black bars
 around it on wider windows.
 
 Dying works as in the game: the screen fades to black, Crash loses a life and warps back in at the last checkpoint crate
-he opened (or the level start), and the crates broken since come back. There is no Game Over screen yet: with no lives
-left he keeps coming back.
+he opened (or the level start), and the crates broken since come back. Losing the last life is Game Over. The game then
+goes to its title level (0x19: the island map, the menus and the "Continue?" screen), which the engine does not have
+yet, so for now Game Over, quitting from the pause screen and finishing a level start the level again as a new game. A
+switch to any other level loads it when its files are in the selection.
 
 The Scripts tab shows the level's GOOL scripts decompiled into readable pseudo-code, one object type at a time.
 
@@ -53,7 +55,7 @@ decompile cleanly.
 | `src/atmosphere.ts` | per-level light animation |
 | `src/camera.ts` | the game's camera ported: camera paths and their links between zones, scripted paths, the follow camera's look-ahead/pan/height/distance offsets and nearest-point search |
 | `src/ram.ts` | flat PS1-style memory: entries copied in at 0x80000000+ with the game's loaded layout |
-| `src/vm.ts` | GOOL interpreter ported from the game: per-zone spawning (crate stacks included), states, events, bytecode, animation, physics, touch tests between Crash and objects, Crash's pad input and run physics, the HUD objects, checkpoints (save, restore after a death), the screen fade |
+| `src/vm.ts` | GOOL interpreter ported from the game: per-zone spawning (crate stacks included), states, events, bytecode, animation, physics, touch tests between Crash and objects, Crash's pad input and run physics, the HUD objects, checkpoints (save, restore after a death), the screen fade, the pause, the update mask, level switch requests |
 | `src/gool/decompile.ts` | GOOL decompiler: lifts bytecode into expressions, builds control flow, structures it and prints pseudo-code |
 | `src/gool/names.json` | names the decompiler uses for variables, globals, events, buttons and per-entry states |
 | `src/collision.ts` | collision ported from the game: zone octrees, floor/wall/ceiling steps, solid objects (crates to stand on, object walls, crates hit from below), ray and ground queries |
@@ -73,5 +75,5 @@ decompile cleanly.
 
 ## Next
 
-Camera path modes 7 and 8 and the focus camera (death close-ups, boss intros), the pause screen, Game Over and the
-memory card save, sound, the game's model lighting, SLST draw order.
+Camera path modes 7 and 8 and the focus camera (death close-ups, boss intros), the title level (island map, menus, the
+Game Over "Continue?" screen, memory card save), carrying lives and items across levels, sound, the game's model lighting, SLST draw order.

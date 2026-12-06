@@ -23,6 +23,9 @@ const status = $("status");
 const levelList = $("levels");
 const detail = $("detail");
 let request = 0;
+/** The levels found in the selection, their list buttons, and the level being shown. */
+let found: { level: LevelFiles; button: HTMLButtonElement }[] = [];
+let shown: LevelFiles | null = null;
 let viewer: Viewer | null = null;
 let start: CameraPoint | null = null;
 /** The level's GOOL entries; decompiled the first time the Scripts tab shows them. */
@@ -75,6 +78,7 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
   if (!viewer) {
     viewer = new Viewer($<HTMLCanvasElement>("view"));
     viewer.onModeChange = showMode;
+    viewer.onLevelRequest = levelRequest;
   }
   viewer.load({
     id,
@@ -106,8 +110,33 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
     (exeTables ? "" : ", no textures (SCUS_949.00 not in the selection)");
 }
 
-async function showLevel(level: LevelFiles): Promise<void> {
+/** Marks the level's button and shows it; `note` goes after the status line once it is loaded. */
+function pickLevel(level: LevelFiles, note = ""): void {
+  levelList.querySelector("[aria-current]")?.removeAttribute("aria-current");
+  found.find((f) => f.level === level)?.button.setAttribute("aria-current", "true");
+  void showLevel(level, note);
+}
+
+/**
+ * The game asked for another level (g_nextLevelId). The title level 0x19 (the island map, the menus and the Game Over
+ * / Continue screen) is not ported yet: until it is, going there starts the current level again as a new game.
+ */
+function levelRequest(id: number, gameMode: number, paused: boolean): void {
+  const target = found.find((f) => f.level.id === id)?.level;
+  if (id !== 0x19 && target) {
+    pickLevel(target);
+    return;
+  }
+  if (!shown) return;
+  const why =
+    gameMode === 0x200 ? "Game Over" : paused ? "Quit to the map" : gameMode === 0x300 || gameMode === 0x400 ? "Level finished" : `Level ${hex(id)} asked for`;
+  const where = id === 0x19 ? "the title level (map, menus, Continue screen) is not in the engine yet" : `level ${hex(id)} is not in the selection`;
+  pickLevel(shown, `${why}: ${where}, so the level starts again as a new game.`);
+}
+
+async function showLevel(level: LevelFiles, note = ""): Promise<void> {
   const mine = ++request;
+  shown = level;
   const title = `${hex(level.id)} ${LEVEL_NAMES[level.id] ?? "(no name)"}`;
   status.textContent = `Reading ${title}...`;
   try {
@@ -156,7 +185,8 @@ async function showLevel(level: LevelFiles): Promise<void> {
     const world = showWorld(level.id, nsf, nsd);
     const chunks = [...nsf.chunkTypes.values()].reduce((a, b) => a + b, 0);
     status.textContent =
-      `${title}: ${chunks} chunks, ${nsf.entries.size + nsf.textures.size} entries read, ${entryCount(nsd)} listed in the NSD, ${ms.toFixed(0)} ms; ${world}`;
+      `${title}: ${chunks} chunks, ${nsf.entries.size + nsf.textures.size} entries read, ${entryCount(nsd)} listed in the NSD, ${ms.toFixed(0)} ms; ${world}` +
+      (note ? `. ${note}` : "");
   } catch (err) {
     if (mine === request) status.textContent = `Could not read ${title}: ${err}`;
   }
@@ -170,18 +200,13 @@ async function showFiles(files: File[]): Promise<void> {
   exeTables = table;
   const levels = findLevels(files);
   detail.replaceChildren();
-  levelList.replaceChildren(
-    ...levels.map((level) => {
-      const button = document.createElement("button");
-      button.textContent = `${hex(level.id)}  ${LEVEL_NAMES[level.id] ?? "(no name)"}`;
-      button.addEventListener("click", () => {
-        levelList.querySelector("[aria-current]")?.removeAttribute("aria-current");
-        button.setAttribute("aria-current", "true");
-        void showLevel(level);
-      });
-      return button;
-    }),
-  );
+  found = levels.map((level) => {
+    const button = document.createElement("button");
+    button.textContent = `${hex(level.id)}  ${LEVEL_NAMES[level.id] ?? "(no name)"}`;
+    button.addEventListener("click", () => pickLevel(level));
+    return { level, button };
+  });
+  levelList.replaceChildren(...found.map((f) => f.button));
   status.textContent = levels.length ? `${levels.length} levels found. Pick one.` : "No levels found: each one needs both its .NSF and .NSD file.";
 }
 
@@ -269,7 +294,7 @@ function showMode(): void {
   if (!viewer) return;
   const mode = viewer.cameraMode;
   $<HTMLSelectElement>("camera").value = mode;
-  const pad = "Click the view. Arrows/WASD move, Space/K jump, J/Shift or L spin";
+  const pad = "Click the view. Arrows/WASD move, Space/K jump, J/Shift or L spin, Enter pause (then Backspace quits)";
   $("help").textContent = !viewer.playing()
     ? "Click the view, then WASD to fly, Q/E down/up, Shift faster, drag to look, wheel for speed, C to change camera"
     : mode === "orbit"

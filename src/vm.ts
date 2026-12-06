@@ -1,6 +1,6 @@
 // GOOL: the game's object scripts. A port of gool_interpret (800201DC) and the object routines around it
 // (spawn, state changes, events, per-frame update, physics, entity paths). Function names are the Ghidra names.
-// World collision is in collision.ts. Left out for now: sound and pausing.
+// World collision is in collision.ts. Left out for now: sound.
 import { Camera } from "./camera.ts";
 import { boxesTouch, Collision, computedWallTables, type Solid } from "./collision.ts";
 import { entryName, NULL_EID, type Nsf } from "./nsf.ts";
@@ -141,6 +141,11 @@ export class Gool {
   /** g_checkpoint (80057974): where Crash comes back after dying (checkpoint_save / checkpoint_restore). */
   private checkpoint: Checkpoint | null = null;
   private fade = 0; // black over the screen this frame, 0-1 (frame_end's fade)
+  /** g_paused: Start toggles it; only the pause screen object runs meanwhile. */
+  paused = false;
+  /** g_nextLevelId: a level the game asked to switch to (-1 none); 0x19 is the title level (map, menus, Game Over). */
+  nextLevel = -1;
+  private drawMask = 0xffff; // g_updateMask while this frame's objects ran (it decides which ones are drawn)
 
   constructor(
     nsf: Nsf, level: number, goolMap: number[], zoneEids: number[], startZone: number | null, trig: Trig, startPath = 0,
@@ -392,7 +397,7 @@ export class Gool {
       for (let o = obj; o; o = ram.r32(o + SIBLING)) {
         if (ram.r32(o + TAG) !== 1) continue;
         const record = ram.r32(o + ANIM);
-        if (record && !(ram.r32(o + MODE) & 0x100) && ram.r32(o + STATUS) === 3) {
+        if (record && !(ram.r32(o + MODE) & 0x100) && ram.r32(o + STATUS) === 3 && this.drawn(o)) {
           const v = (off: number) => [0, 1, 2].map((a) => ram.r32(o + off + 4 * a));
           const kind = ram.u8at(record);
           const mode = ram.r32(o + MODE);
@@ -441,6 +446,12 @@ export class Gool {
     this.padPrevPressed = this.padPressed;
     this.padHeld = held;
     this.padPressed = ~this.padPrevHeld & held & 0xf9ff;
+    // game_loop: a pending level switch stops this level (the page loads the next one); g_gameMode 0x200 (Game Over),
+    // 0x300 and 0x400 (level ends) go back to the title level
+    if (this.nextLevel === -1 && this.level !== 0x19 && [0x200, 0x300, 0x400].includes(this.global(17) | 0)) this.nextLevel = 0x19;
+    if (this.nextLevel !== -1) return;
+    // Start toggles the pause (not on the title, 2D and special levels, unless g[74] allows it)
+    if (this.padPressed & PAD.START && this.crashAlive) this.togglePause();
     this.cameraYaw = Math.round((yaw / Math.PI) * 2048) & 0xfff;
     ram.w32(this.globals + 4 * 15, this.cameraYaw);
     for (let a = 0; a < 3; a++) ram.w32(this.globals + 4 * (37 + a), Math.round(camera[a] * 256));
@@ -452,7 +463,7 @@ export class Gool {
     // before Crash exists
     if (!this.zoneReady) this.enterZone(this.currentZone);
     if (this.crashAlive && this.camera.path) {
-      this.camera.update();
+      if (!this.paused) this.camera.update();
     } else {
       const at = this.crashAlive ? ram.r32(this.player + ZONE) : this.zoneHolding(camera.map((v) => Math.round(v * 256)));
       if (at) this.enterZone(at);
@@ -460,10 +471,46 @@ export class Gool {
     this.spawnPending();
     // gool_update_all (8001D5EC)
     this.solids.length = 0;
-    for (let i = 0; i < 8; i++) this.listForeach(this.lists[i], (o) => this.objectUpdate(o));
+    this.drawMask = this.global(9);
+    for (let i = 0; i < 8; i++) this.listForeach(this.lists[i], (o) => this.objectUpdate(o, !this.paused));
+    if (this.nextLevel !== -1) this.broadcastAll(0x2900); // the level is about to close
+    if (!this.paused && this.drawMask & 0x1000) this.gameTimer++;
     this.frameEnd();
     this.frameCount++;
-    this.gameTimer++;
+  }
+
+  /** gool_broadcast_event(0, event): every object hears it. */
+  private broadcastAll(event: number): void {
+    const ram = this.ram;
+    for (let i = 0; i < 8; i++) {
+      for (let o = this.first(this.lists[i]); o; ) {
+        const next = ram.r32(o + SIBLING);
+        this.postorder(o, (t) => this.broadcastTo(t, 0, event, 0, 0, 0));
+        o = next;
+      }
+    }
+  }
+
+  /**
+   * game_loop's pause: pausing spawns the pause screen (DispC subtype 4) in list 7 as g[12]; unpausing sends it event
+   * 0xC (its script then clears g[12]). Not in levels 0x19, 0x2D, 0x38 unless g[74] >= 1, never while g[74] = -1.
+   */
+  private togglePause(): void {
+    const ram = this.ram;
+    const g74 = this.global(74) | 0;
+    if (([0x19, 0x2d, 0x38].includes(this.level) || g74 === -1) && g74 < 1) return;
+    this.paused = !this.paused;
+    const pauseObject = this.global(12) | 0;
+    if (!this.paused) {
+      if (pauseObject) {
+        this.sendEvent(0, pauseObject, 0xc00, 1, this.argBuffer([0]));
+        ram.w32(this.globals + 4 * 12, 0);
+      }
+    } else if (!pauseObject) {
+      const obj = this.spawn(this.lists[7], 4, 4, 0, 0, false);
+      if (obj > -0x100 && obj <= 0) this.paused = false;
+      else ram.w32(this.globals + 4 * 12, obj);
+    }
   }
 
   /**
@@ -488,6 +535,45 @@ export class Gool {
     this.ram.w32(this.globals + 4 * 106, fade);
     this.fade = Math.max(0, Math.min(0x100, black)) / 0x100;
     this.ram.w32(this.globals + 4 * 9, g(4));
+  }
+
+  /**
+   * gool_object_update's g_updateMask test (8001DA0C): bit 8 lets objects run at all, then per category 0x100 → 0x20,
+   * 0x200 → 0x100, 0x300/0x500/0x600 → 0x80, 0x400 → 0x400; objects with mode 0x2000000 or state flags 0x20000 run
+   * while bit 0x8000 is set. `always`: the object runs even while paused (the pause screens, DispC subtypes 4 and 7).
+   */
+  private updateGate(obj: number): { go: number; always: boolean } {
+    const ram = this.ram;
+    const mask = this.global(9);
+    if (!(mask & 8)) return { go: 0, always: false };
+    if ((ram.r32(obj + MODE) & 0x2000000 || ram.r32(obj + STATE_FLAGS) & 0x20000) && mask & 0x8000) return { go: 1, always: false };
+    const item0 = ram.r32(ram.r32(obj + ENTRY) + ITEM0);
+    const category = ram.r32(item0 + 4);
+    if (category === 0x300 || category === 0x500 || category === 0x600) return { go: mask & 0x80, always: false };
+    if (category === 0x100) return { go: mask & 0x20, always: false };
+    if (category === 0x400) return { go: mask & 0x400, always: false };
+    if (category === 0x200) {
+      const subtype = ram.r32(obj + SUBTYPE);
+      return { go: mask & 0x100, always: ram.r32(item0) === 4 && (subtype === 4 || subtype === 7) };
+    }
+    return { go: 8, always: false };
+  }
+
+  /**
+   * Its drawing test: g_updateMask bit 4, then per category 0x100 → 0x10, 0x200 → 0x200, 0x300/0x500/0x600 → 0x40,
+   * 0x400 → 0x800; mode 0x2000000 or state flags 0x20000 with bit 0x4000.
+   */
+  private drawn(obj: number): boolean {
+    const ram = this.ram;
+    const mask = this.drawMask;
+    if (!(mask & 4)) return false;
+    if ((ram.r32(obj + MODE) & 0x2000000 || ram.r32(obj + STATE_FLAGS) & 0x20000) && mask & 0x4000) return true;
+    const category = ram.r32(ram.r32(ram.r32(obj + ENTRY) + ITEM0) + 4);
+    if (category === 0x300 || category === 0x500 || category === 0x600) return (mask & 0x40) !== 0;
+    if (category === 0x100) return (mask & 0x10) !== 0;
+    if (category === 0x200) return (mask & 0x200) !== 0;
+    if (category === 0x400) return (mask & 0x800) !== 0;
+    return false;
   }
 
   /** How dark the screen fade makes the picture this frame: 0 none, 1 black. */
@@ -913,9 +999,11 @@ export class Gool {
   }
 
   /** gool_object_update: trans block every frame, the code block once its animation wait is over, then physics. */
-  private objectUpdate(obj: number): number {
+  private objectUpdate(obj: number, run: boolean): number {
     const ram = this.ram;
     if (ram.r32(obj + STATUS) !== 3) return -0xff;
+    const gate = this.updateGate(obj);
+    if (!gate.go || !(run || gate.always)) return -0xff;
     this.current = obj;
     try {
       const mode = ram.r32(obj + MODE);
@@ -1650,7 +1738,8 @@ export class Gool {
         }
         break;
       case 12:
-        if (imm === 0) this.checkpointSave(obj, 0);
+        if (imm === 9 && pb) this.nextLevel = ram.r32(pb) >> 8; // set_next_level
+        else if (imm === 0) this.checkpointSave(obj, 0);
         else if (imm === 1) this.checkpointRestore();
         else if (imm === 2 && pb) this.link(obj, this.lists[(ram.r32(pb) >>> 8) & 7]);
         else if (imm === 8) {

@@ -194,6 +194,9 @@ export class Viewer {
   private readonly keys = new Set<string>();
   private lastTime = 0;
   private fadeShown = 0; // the game's screen fade as last applied to the canvas
+  private levelAsked = false; // the level's switch request has been passed on
+  /** Called once when the game asks for another level (g_nextLevelId): Game Over, level ends, quitting from the pause. */
+  onLevelRequest: ((level: number, gameMode: number, paused: boolean) => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -232,6 +235,7 @@ export class Viewer {
     gl.deleteTexture(this.pages);
     gl.deleteTexture(this.templates);
     this.level = level;
+    this.levelAsked = false;
     this.world = this.upload(level.world);
     this.skies = new Map([...level.skies].map(([eid, mesh]) => [eid, this.upload(mesh)]));
     this.pages = this.texture(gl.TEXTURE_2D_ARRAY);
@@ -319,6 +323,10 @@ export class Viewer {
     if (objects) {
       objects.vm.tick(this.position, this.yaw, this.buttons(), { ...this.axes(), focal: this.screenFocal() });
       // the game's fade to and from black (deaths, respawns); the bars around the 4:3 view are black anyway
+      if (objects.vm.nextLevel !== -1 && !this.levelAsked) {
+        this.levelAsked = true;
+        this.onLevelRequest?.(objects.vm.nextLevel, objects.vm.global(17) | 0, objects.vm.paused);
+      }
       const fade = objects.vm.screenFade();
       if (fade !== this.fadeShown) {
         this.canvas.style.filter = fade ? `brightness(${1 - fade})` : "";
