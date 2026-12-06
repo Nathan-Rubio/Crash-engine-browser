@@ -6,6 +6,7 @@ import { buildMesh, STRIDE } from "./mesh.ts";
 import { entryCount, goolMap, loadingBanner, projection, startPath, startZone } from "./nsd.ts";
 import { modelFrame, objectSprites, screenSprites, spriteWorlds } from "./objects.ts";
 import { entryName, loadNsf, NULL_EID, TYPES, type Nsf } from "./nsf.ts";
+import { decodePicture } from "./screens.ts";
 import { pagePreview } from "./texture.ts";
 import { type CameraMode, Viewer } from "./viewer.ts";
 import { computedTrig, Gool } from "./vm.ts";
@@ -27,6 +28,8 @@ let request = 0;
 let found: { level: LevelFiles; button: HTMLButtonElement }[] = [];
 let shown: LevelFiles | null = null;
 let viewer: Viewer | null = null;
+/** The running level's interpreter (its globals go on to the next level the game asks for). */
+let running: Gool | null = null;
 let start: CameraPoint | null = null;
 /** The level's GOOL entries; decompiled the first time the Scripts tab shows them. */
 let scripts: {
@@ -63,7 +66,7 @@ function drawImage(image: ImageData): HTMLCanvasElement {
 }
 
 /** Builds the 3D view of a level and returns a line about it for the status bar. */
-function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
+function showWorld(id: number, nsf: Nsf, nsd: Uint8Array, carried: Int32Array | null): string {
   const all = [...nsf.entries.values()];
   const worlds = new Map(all.filter((e) => e.type === 3).map((e) => [e.eid, decodeWgeo(e.items)]));
   const zones = new Map(all.filter((e) => e.type === 7).map((e) => [e.eid, decodeZone(e.items)]));
@@ -73,7 +76,8 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
   const build = (list: World[]) => buildMesh(list, layers, exeTables !== null);
   const world = build([...worlds.values()].filter((w) => !w.sky));
   const skies = new Map([...worlds].filter(([, w]) => w.sky).map(([eid, w]) => [eid, build([w])]));
-  const vm = new Gool(nsf, id, goolMap(nsd), [...zones.keys()], startZone(nsd), exeTables ?? computedTrig(), startPath(nsd));
+  const vm = new Gool(nsf, id, goolMap(nsd), [...zones.keys()], startZone(nsd), exeTables ?? computedTrig(), startPath(nsd), carried);
+  running = vm;
   const spawned = vm.spawnEntities();
   if (!viewer) {
     viewer = new Viewer($<HTMLCanvasElement>("view"));
@@ -95,6 +99,7 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
       sprites: (views, right, up) => build(spriteWorlds(objectSprites(vm, views), right, up)),
       hud: (views) => build(spriteWorlds(screenSprites(vm, views), [1, 0, 0], [0, 1, 0])),
     },
+    picture: (eid) => decodePicture(nsf, eid),
     pages: [...nsf.textures.values()],
     uvTemplates: exeTables?.uvTemplates ?? null,
     atmosphere: new Atmosphere(id, exeTables),
@@ -106,35 +111,40 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
   const meshes = [world, ...skies.values()];
   const polys = meshes.reduce((n, m) => n + m.data.byteLength, 0) / (3 * STRIDE);
   const problems = meshes.reduce((n, m) => n + m.problems, 0);
-  return `${polys} polygons, ${spawned} objects running their scripts${vm.crash() ? "" : ", no Crash in this level"}` + (problems ? `, ${problems} with problems` : "") +
+  const who = vm.screens ? ", title screens (Enter = Start, Space = X)" : vm.crash() ? "" : ", no Crash in this level";
+  return `${polys} polygons, ${spawned} objects running their scripts${who}` + (problems ? `, ${problems} with problems` : "") +
     (exeTables ? "" : ", no textures (SCUS_949.00 not in the selection)");
 }
 
-/** Marks the level's button and shows it; `note` goes after the status line once it is loaded. */
-function pickLevel(level: LevelFiles, note = ""): void {
+/**
+ * Marks the level's button and shows it; `note` goes after the status line once it is loaded. `carried`: the globals
+ * of the level before (lives, fruit, progress), when the game itself switches levels; null starts a new game.
+ */
+function pickLevel(level: LevelFiles, note = "", carried: Int32Array | null = null): void {
   levelList.querySelector("[aria-current]")?.removeAttribute("aria-current");
   found.find((f) => f.level === level)?.button.setAttribute("aria-current", "true");
-  void showLevel(level, note);
+  void showLevel(level, note, carried);
 }
 
 /**
- * The game asked for another level (g_nextLevelId). The title level 0x19 (the island map, the menus and the Game Over
- * / Continue screen) is not ported yet: until it is, going there starts the current level again as a new game.
+ * The game asked for another level (g_nextLevelId): the island map picked one, or a level ended, was quit, or the
+ * lives ran out (all three go back to the title level 0x19). The globals go along, as they do in the game.
  */
 function levelRequest(id: number, gameMode: number, paused: boolean): void {
   const target = found.find((f) => f.level.id === id)?.level;
-  if (id !== 0x19 && target) {
-    pickLevel(target);
+  const carried = running?.globalWords() ?? null;
+  if (target) {
+    pickLevel(target, "", carried);
     return;
   }
   if (!shown) return;
   const why =
     gameMode === 0x200 ? "Game Over" : paused ? "Quit to the map" : gameMode === 0x300 || gameMode === 0x400 ? "Level finished" : `Level ${hex(id)} asked for`;
-  const where = id === 0x19 ? "the title level (map, menus, Continue screen) is not in the engine yet" : `level ${hex(id)} is not in the selection`;
-  pickLevel(shown, `${why}: ${where}, so the level starts again as a new game.`);
+  const where = id === 0x19 ? "the title level (S0000019) is not in the selection" : `level ${hex(id)} is not in the selection`;
+  pickLevel(shown, `${why}: ${where}, so this level starts again as a new game.`);
 }
 
-async function showLevel(level: LevelFiles, note = ""): Promise<void> {
+async function showLevel(level: LevelFiles, note = "", carried: Int32Array | null = null): Promise<void> {
   const mine = ++request;
   shown = level;
   const title = `${hex(level.id)} ${LEVEL_NAMES[level.id] ?? "(no name)"}`;
@@ -182,7 +192,7 @@ async function showLevel(level: LevelFiles, note = ""): Promise<void> {
     }
 
     setScripts(nsf, nsd);
-    const world = showWorld(level.id, nsf, nsd);
+    const world = showWorld(level.id, nsf, nsd, carried);
     const chunks = [...nsf.chunkTypes.values()].reduce((a, b) => a + b, 0);
     status.textContent =
       `${title}: ${chunks} chunks, ${nsf.entries.size + nsf.textures.size} entries read, ${entryCount(nsd)} listed in the NSD, ${ms.toFixed(0)} ms; ${world}` +

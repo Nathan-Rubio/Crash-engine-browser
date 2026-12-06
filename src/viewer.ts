@@ -2,6 +2,7 @@
 import type { Atmosphere, Light } from "./atmosphere.ts";
 import { STRIDE, type Mesh } from "./mesh.ts";
 import { modelMatrix } from "./objects.ts";
+import type { Picture } from "./screens.ts";
 import { PAD, type Gool, type ObjectView } from "./vm.ts";
 import type { CameraPoint, Zone } from "./zones.ts";
 
@@ -85,6 +86,27 @@ void main() {
 }`;
 
 // Pages are raw 64 KB chunks, 512 bytes x 128 rows. Like the PS1 GPU: find the texel, then its palette entry.
+// The title screens' tile pictures: one RGBA quad in PS1 screen pixels (512 x 240, y down, from the centre).
+const PICTURE_VERTEX = `#version 300 es
+uniform vec4 uRect; // left, top, width, height in screen pixels
+out vec2 vUv;
+void main() {
+  vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  vUv = corner;
+  vec2 p = uRect.xy + corner * uRect.zw;
+  gl_Position = vec4(p.x / 256.0, -p.y / 120.0, 0.0, 1.0);
+}`;
+
+const PICTURE_FRAGMENT = `#version 300 es
+precision mediump float;
+uniform sampler2D uPicture;
+in vec2 vUv;
+out vec4 color;
+void main() {
+  color = texture(uPicture, vUv);
+  if (color.a < 0.5) discard; // palette colour 0 is see-through
+}`;
+
 const FRAGMENT = `#version 300 es
 precision highp float;
 precision highp int;
@@ -146,6 +168,8 @@ export interface Level {
   zones: Zone[];
   /** The level's objects, run by the GOOL interpreter. */
   objects: LevelObjects;
+  /** A title screen's tile picture by MDAT EID (the title level only). */
+  picture?: (eid: number) => Picture | null;
   pages: Uint8Array[];
   uvTemplates: Uint8Array | null;
   atmosphere: Atmosphere;
@@ -177,6 +201,8 @@ export class Viewer {
   private readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGL2RenderingContext;
   private readonly program: WebGLProgram;
+  private readonly pictureProgram: WebGLProgram;
+  private picture: { eid: number; texture: WebGLTexture | null; width: number; height: number } | null = null;
   private readonly uniforms: Record<string, WebGLUniformLocation | null> = {};
   private pages: WebGLTexture | null = null;
   private templates: WebGLTexture | null = null;
@@ -192,6 +218,7 @@ export class Viewer {
   private pending = 0; // seconds not yet turned into game frames
   private readonly wobble = Array.from({ length: 16 }, (_, i) => 16 * i - WOBBLE_SIZE);
   private readonly keys = new Set<string>();
+  private readonly tapped = new Set<string>(); // keys pressed since the last game frame (a tap shorter than a frame still counts)
   private lastTime = 0;
   private fadeShown = 0; // the game's screen fade as last applied to the canvas
   private levelAsked = false; // the level's switch request has been passed on
@@ -203,17 +230,21 @@ export class Viewer {
     const gl = canvas.getContext("webgl2", { alpha: false });
     if (!gl) throw new Error("this browser has no WebGL2");
     this.gl = gl;
-    const program = gl.createProgram()!;
-    for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]] as const) {
-      const shader = gl.createShader(type)!;
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? "shader");
-      gl.attachShader(program, shader);
-    }
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? "link");
-    this.program = program;
+    const link = (vertex: string, fragment: string) => {
+      const program = gl.createProgram()!;
+      for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]] as const) {
+        const shader = gl.createShader(type)!;
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? "shader");
+        gl.attachShader(program, shader);
+      }
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? "link");
+      return program;
+    };
+    const program = (this.program = link(VERTEX, FRAGMENT));
+    this.pictureProgram = link(PICTURE_VERTEX, PICTURE_FRAGMENT);
     for (const name of [
       "uMatrix", "uModel", "uTextured", "uGroup", "uBlended", "uPages", "uMaterials", "uTemplates", "uTimer", "uEffect", "uPlain",
       "uMarked", "uFog", "uFogColor", "uLight", "uWobble",
@@ -234,6 +265,8 @@ export class Viewer {
     this.hudFrame = -1;
     gl.deleteTexture(this.pages);
     gl.deleteTexture(this.templates);
+    gl.deleteTexture(this.picture?.texture ?? null);
+    this.picture = null;
     this.level = level;
     this.levelAsked = false;
     this.world = this.upload(level.world);
@@ -292,16 +325,23 @@ export class Viewer {
     this.onModeChange?.();
   }
 
-  /** True while Crash is in the level and the pad drives him (game or orbit camera). */
+  /** True while Crash is in the level and the pad drives him (game or orbit camera); on the title level, always. */
   playing(): boolean {
-    return this.cameraMode !== "free" && !!this.level?.objects.vm.crash();
+    return this.cameraMode !== "free" && (!!this.level?.objects.vm.crash() || this.title());
+  }
+
+  /** The title level (title, menus, island map): its own camera only, as there is no Crash to orbit. */
+  private title(): boolean {
+    return !!this.level?.objects.vm.screens;
   }
 
   /** Held pad bits from the keyboard and the first connected gamepad (play mode only: free mode leaves Crash alone). */
   private buttons(): number {
     let bits = 0;
+    const codes = [...this.keys, ...this.tapped];
+    this.tapped.clear();
     if (!this.playing()) return 0;
-    for (const code of this.keys) bits |= KEY_PAD[code] ?? 0;
+    for (const code of codes) bits |= KEY_PAD[code] ?? 0;
     for (const pad of navigator.getGamepads?.() ?? []) {
       if (!pad) continue;
       pad.buttons.forEach((b, i) => {
@@ -374,6 +414,7 @@ export class Viewer {
         this.setCameraMode(CAMERA_MODES[(CAMERA_MODES.indexOf(this.cameraMode) + 1) % CAMERA_MODES.length]);
       }
       this.keys.add(e.code);
+      this.tapped.add(e.code);
       e.preventDefault();
     });
     c.addEventListener("keyup", (e) => this.keys.delete(e.code));
@@ -407,20 +448,20 @@ export class Viewer {
 
   /** True while the game's camera drives the view. */
   private gameView(): boolean {
-    return this.cameraMode === "game" && this.playing();
+    return (this.cameraMode === "game" || this.title()) && this.playing();
   }
 
   /** Focal length (vertical, for a 4:3 view): the game's projection for the game camera, else 50 degrees. */
   private focal(): number {
-    return this.gameView() && this.level ? this.level.projection / 192 : FOCAL;
+    return this.gameView() && this.level ? (this.level.objects.vm.projection || this.level.projection) / 192 : FOCAL;
   }
 
   /** Where the camera looks from: the game camera, behind and above Crash (orbit), or the free-fly position. */
   private follow(seconds: number): void {
     const vm = this.level?.objects.vm;
     const crash = vm?.crash();
-    if (this.cameraMode === "free" || !vm || !crash) return;
-    if (this.cameraMode === "game") {
+    if (this.cameraMode === "free" || !vm || (!crash && !this.title())) return;
+    if (this.cameraMode === "game" || this.title() || !crash) {
       // the game camera, as the camera paths place it; before it has a path (or while Crash is gone) the view stays put
       const game = vm.gameCamera();
       if (!game) return;
@@ -553,6 +594,8 @@ export class Viewer {
     gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!this.world || !this.level) return;
+    this.drawPicture();
+    const worldShown = this.level.objects.vm.worldShown();
     gl.useProgram(this.program);
     const u = this.uniforms;
     gl.activeTexture(gl.TEXTURE0);
@@ -575,14 +618,14 @@ export class Viewer {
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.uniform1i(u.uEffect, effect === 0x10 ? 0 : effect); // the plain fog renderer leaves the sky alone
-    for (const eid of zone?.worlds ?? []) {
+    for (const eid of worldShown ? zone?.worlds ?? [] : []) {
       const sky = this.skies.get(eid);
       if (sky) this.draw(sky, this.matrix([0, 0, 0]));
     }
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.uniform1i(u.uEffect, effect);
     const eye = this.matrix(this.position);
-    this.draw(this.world, eye);
+    if (worldShown) this.draw(this.world, eye);
     if (!this.showObjects) return;
     gl.uniform1i(u.uEffect, 0); // objects have their own lighting in the game; not the world renderer's
     const objects = this.level.objects;
@@ -616,6 +659,36 @@ export class Viewer {
     gl.disable(gl.DEPTH_TEST);
     this.draw(this.hud!, this.screenMatrix());
     gl.enable(gl.DEPTH_TEST);
+  }
+
+  /** The title screen's tile picture, behind everything (screen_render adds it at the far end of the ordering table). */
+  private drawPicture(): void {
+    const gl = this.gl;
+    const want = this.level?.objects.vm.picture();
+    if (!want || !this.level?.picture) return;
+    if (this.picture?.eid !== want.eid) {
+      gl.deleteTexture(this.picture?.texture ?? null);
+      const image = this.level.picture(want.eid);
+      let texture: WebGLTexture | null = null;
+      if (image) {
+        texture = this.texture(gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, image.width, image.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, image.rgba);
+      }
+      this.picture = { eid: want.eid, texture, width: image?.width ?? 0, height: image?.height ?? 0 };
+    }
+    if (!this.picture.texture) return;
+    gl.useProgram(this.pictureProgram);
+    gl.bindVertexArray(null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.picture.texture);
+    gl.uniform1i(gl.getUniformLocation(this.pictureProgram, "uPicture"), 0);
+    const [sx, sy] = want.scroll;
+    gl.uniform4f(gl.getUniformLocation(this.pictureProgram, "uRect"), -256 - sx, -120 - sy, this.picture.width, this.picture.height);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
   /** Number of objects the interpreter has alive and drawable. */

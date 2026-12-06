@@ -29,7 +29,11 @@ export function startPath(nsd: Uint8Array): number {
  */
 export function projection(nsd: Uint8Array): number {
   const o = 0x520 + entryCount(nsd) * 8 + 0x114;
-  const value = o + 4 <= nsd.length ? view(nsd).getUint32(o, true) : 0;
+  return projectionDistance(o + 4 <= nsd.length ? view(nsd).getUint32(o, true) : 0);
+}
+
+/** H for a level header +0x114 value (FUN_80017790's table); the title screens change it per screen. */
+export function projectionDistance(value: number): number {
   return ({ 0x1e: 960, 0x25: 800, 0x37: 500, 0x3c: 460, 0x5a: 288 } as Record<number, number>)[value] ?? 288;
 }
 

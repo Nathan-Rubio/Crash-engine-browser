@@ -31,6 +31,11 @@ export function entryName(eid: number): string {
   return [25, 19, 13, 7, 1].map((s) => CHARSET[(eid >>> s) & 0x3f]).join("");
 }
 
+/** The other way (FUN_80012660): a 5-letter name to its EID; bit 0 marks an EID. */
+export function entryEid(name: string): number {
+  return ([25, 19, 13, 7, 1].reduce((e, s, i) => e | (Math.max(0, CHARSET.indexOf(name[i])) << s), 0) | 1) >>> 0;
+}
+
 export function view(b: Uint8Array): DataView {
   return new DataView(b.buffer, b.byteOffset, b.byteLength);
 }

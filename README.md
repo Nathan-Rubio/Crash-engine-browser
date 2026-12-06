@@ -10,7 +10,9 @@ locally in the browser; nothing is uploaded.
     npm install
     npm run dev
 
-Open the address it prints, choose your `extracted` folder and pick a level.
+Open the address it prints, choose your `extracted` folder and pick a level. Pick **19 Title and island map** to play
+from the start, as on the console: the Universal and Naughty Dog screens, the title menu (Enter is Start, Space is X),
+then the island map, where the arrows walk Crash between the levels you have reached and X enters one.
 
 Click the view to play: arrows or WASD move Crash, Space or K jumps, J, Shift or L spins, Enter (Start) pauses and
 Backspace (Select) on the pause screen quits to the map. A gamepad works too (standard mapping, left stick or d-pad). The camera menu (or C, which cycles) picks the view: **Game camera** (the
@@ -20,10 +22,11 @@ Shift faster) while Crash waits until you switch back. The view is always 4:3, t
 around it on wider windows.
 
 Dying works as in the game: the screen fades to black, Crash loses a life and warps back in at the last checkpoint crate
-he opened (or the level start), and the crates broken since come back. Losing the last life is Game Over. The game then
-goes to its title level (0x19: the island map, the menus and the "Continue?" screen), which the engine does not have
-yet, so for now Game Over, quitting from the pause screen and finishing a level start the level again as a new game. A
-switch to any other level loads it when its files are in the selection.
+he opened (or the level start), and the crates broken since come back. Losing the last life is Game Over: the game goes
+back to its title level for the "Continue?" screen (yes refills the lives and opens the map). Quitting from the pause
+screen and finishing a level go back to the island map. When the game switches levels, its state goes along (lives,
+fruit, the levels reached, where Crash stands on the map), so the title level and the levels you play need to be in
+the selection; a level whose files are missing starts the current one again instead.
 
 The Scripts tab shows the level's GOOL scripts decompiled into readable pseudo-code, one object type at a time.
 
@@ -48,12 +51,13 @@ decompile cleanly.
 | File | Does |
 |---|---|
 | `src/nsf.ts` | NSF chunks (with decompression), entries, entry names |
+| `src/screens.ts` | the title level's screens (splash pictures, title menu, Game Over, island map): which zone, projection and tile picture each one uses, the fades between them, and the MDAT/IMAG/IPAL picture decoder |
 | `src/nsd.ts` | NSD header: entry count, loading banner, start zone and camera path, GOOL map, projection distance |
 | `src/wgeo.ts` | world geometry |
 | `src/zones.ts` | zones: world list, camera paths, sky colour, objects |
 | `src/exe.ts` | tables read from SCUS_949.00 (UV templates, light flicker) |
 | `src/atmosphere.ts` | per-level light animation |
-| `src/camera.ts` | the game's camera ported: camera paths and their links between zones, scripted paths, the follow camera's look-ahead/pan/height/distance offsets and nearest-point search |
+| `src/camera.ts` | the game's camera ported: camera paths and their links between zones, scripted paths, the follow camera's look-ahead/pan/height/distance offsets and nearest-point search, and the island map's modes (7 turns around the island toward Crash, 8 steps along the bridges) |
 | `src/ram.ts` | flat PS1-style memory: entries copied in at 0x80000000+ with the game's loaded layout |
 | `src/vm.ts` | GOOL interpreter ported from the game: per-zone spawning (crate stacks included), states, events, bytecode, animation, physics, touch tests between Crash and objects, Crash's pad input and run physics, the HUD objects, checkpoints (save, restore after a death), the screen fade, the pause, the update mask, level switch requests |
 | `src/gool/decompile.ts` | GOOL decompiler: lifts bytecode into expressions, builds control flow, structures it and prints pseudo-code |
@@ -75,5 +79,5 @@ decompile cleanly.
 
 ## Next
 
-Camera path modes 7 and 8 and the focus camera (death close-ups, boss intros), the title level (island map, menus, the
-Game Over "Continue?" screen, memory card save), carrying lives and items across levels, sound, the game's model lighting, SLST draw order.
+The focus camera (death close-ups, boss intros), demo playback (the title plays recorded demos when left alone; in the
+engine Crash just stands in them), memory card saves and passwords, sound, the game's model lighting, SLST draw order.

@@ -25,7 +25,7 @@ export interface CameraHost {
 
 const ITEM0 = 0x10, ITEM1 = 0x14;
 const POS = 0x80, V56 = 0x140;
-const G_UPDATE_MASK = 9, G_GAME_MODE = 17, G_LEVEL_DONE_FRAME = 65;
+const G_UPDATE_MASK = 9, G_GAME_MODE = 17, G_MAP_YAW = 64, G_LEVEL_DONE_FRAME = 65, G_MAP_STEP = 66;
 const PLAYING = 0x100;
 
 // camera path header
@@ -140,9 +140,112 @@ export class Camera {
         this.host.setGlobal(G_GAME_MODE, PLAYING);
         this.follow(player);
         return;
+      case 7:
+        this.turnToward();
+        return;
+      case 8:
+        this.step();
+        return;
       default:
-        return; // 7 (along the path toward Crash's heading) and 8 (stepping) are not ported yet
+        return;
     }
+  }
+
+  /**
+   * Mode 7, the island map: the camera circles the island along a ring of paths until it faces g[64] (the map Crash's
+   * heading). g[66]: 0 holds; -1 jumps to the point whose yaw is g[64], then 1; 1-4 and 7+ step one point a frame
+   * toward g[64] (bit 4 = four points at once); 5 and 6 step forward. Going back walks the ring forward to the point
+   * just before this one.
+   */
+  private turnToward(): void {
+    const ram = this.ram;
+    const host = this.host;
+    let dir = host.global(G_MAP_STEP) | 0;
+    const target = host.global(G_MAP_YAW);
+    if (dir === 0) return;
+    let turn: number;
+    if (dir === -1) {
+      dir = 1;
+      turn = -(target & 0xfff);
+    } else if (dir === 5 || dir === 6) turn = 0x22;
+    else {
+      const d = angleDiff(this.rotation[1], target);
+      turn = Math.abs(d) < 0x17 ? 0 : Math.sign(d);
+    }
+    const jumping = (host.global(G_MAP_STEP) | 0) === -1;
+    const fast = dir & 4;
+    let path = this.path;
+    let progress = this.progress;
+    let found = 0;
+    let foundProgress = 0;
+    for (;;) {
+      const at = progress;
+      if (turn === 0) break;
+      found = path;
+      foundProgress = at;
+      if (jumping && Math.abs(angleDiff(ram.s16(path + FIRST_POINT + 12 * (at >> 8) + 8), Math.abs(turn))) < 0x17) break;
+      let next = at + (fast ? 0x400 : 0x100);
+      if (next >= this.count(path) << 8) {
+        // off the end: the link that matches the direction (any one if there is a single link), else one not marked 4
+        const links = ram.r32(path + LINKS);
+        let pick = -1;
+        for (let k = 0; k < links; k++) {
+          const end = ram.u8at(path + 0x0f + 4 * k);
+          if (end === dir || (pick === -1 && (links === 1 || (dir & 3) === (end & 3)))) pick = k;
+        }
+        if (pick === -1) for (let k = 0; k < links && pick === -1; k++) if (!(ram.u8at(path + 0x0f + 4 * k) & 4)) pick = k;
+        if (pick === -1) break;
+        const linked = this.linkPath(path, pick);
+        if (!linked.path) break;
+        const start = ram.u8at(path + 0x0f + 4 * pick) & 1;
+        path = linked.path;
+        next = start ? 0 : (this.count(path) - 1) * 256;
+        if (fast) {
+          [found, foundProgress] = [path, next];
+          break;
+        }
+      } else if (fast) {
+        [found, foundProgress] = [path, next];
+        break;
+      }
+      if (turn > 0) {
+        [found, foundProgress] = [path, next];
+        break;
+      }
+      progress = next;
+      if (path === this.path && next >> 8 === this.progress >> 8) break;
+    }
+    if (jumping) host.setGlobal(G_MAP_STEP, dir);
+    if (!found || (found === this.path && foundProgress === this.progress)) return;
+    this.setPath(this.zoneOf(found), found, foundProgress);
+  }
+
+  /**
+   * Mode 8, the bridges between the islands: one point a frame, forward when g[66] bit 0 is set, else back; off an
+   * end through the link whose byte 0 matches (g[66] & 3) ^ 3. Arriving on a path of another mode sets g[66] = 1.
+   */
+  private step(): void {
+    const ram = this.ram;
+    const dir = this.host.global(G_MAP_STEP);
+    const links = ram.r32(this.path + LINKS);
+    let pick = -1;
+    for (let k = 0; k < links; k++) {
+      if ((ram.u8at(this.path + 0x0c + 4 * k) & 3) === ((dir & 3) ^ 3)) {
+        pick = k;
+        break;
+      }
+    }
+    const viaLink = () => {
+      const linked = this.linkPath(this.path, pick);
+      const start = ram.u8at(this.path + 0x0f + 4 * pick) & 1;
+      if (linked.path) this.setPath(linked.zone, linked.path, start ? 0 : (this.count(linked.path) - 1) * 256);
+    };
+    if (!(dir & 1)) {
+      if ((this.progress >> 8) - 1 >= 0) this.setPath(this.zone, this.path, this.progress - 0x100);
+      else if (pick !== -1) viaLink();
+    } else if ((this.progress >> 8) + 1 < this.count(this.path)) this.setPath(this.zone, this.path, this.progress + 0x100);
+    else if (pick !== -1) viaLink();
+    if (ram.s16(this.path + MODE) !== 8) this.host.setGlobal(G_MAP_STEP, 1);
   }
 
   // ---------------------------------------------------------------------------------------------------- path data

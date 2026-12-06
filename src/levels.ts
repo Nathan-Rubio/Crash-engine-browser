@@ -18,7 +18,7 @@ export const LEVEL_NAMES: Record<number, string> = {
   0x16: "The High Road",
   0x17: "Ripper Roo",
   0x18: "Up the Creek",
-  0x19: "Map (and title)",
+  0x19: "Title and island map",
   0x1a: "Native Fortress",
   0x1b: "Nitrus Brio",
   0x1c: "Temple Ruins",

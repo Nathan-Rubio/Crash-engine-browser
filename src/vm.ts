@@ -4,7 +4,9 @@
 import { Camera } from "./camera.ts";
 import { boxesTouch, Collision, computedWallTables, type Solid } from "./collision.ts";
 import { entryName, NULL_EID, type Nsf } from "./nsf.ts";
+import { projectionDistance } from "./nsd.ts";
 import { BASE, Ram } from "./ram.ts";
+import { Screens } from "./screens.ts";
 
 // Object fields (byte offsets). Variables start at +0x60: var i = +0x60 + 4i.
 const TAG = 0x00, STATUS = 0x04, BOX = 0x08, ENTRY = 0x20, CODE = 0x24, ZONE = 0x28, STATE = 0x2c, LIGHT = 0x30;
@@ -146,9 +148,14 @@ export class Gool {
   /** g_nextLevelId: a level the game asked to switch to (-1 none); 0x19 is the title level (map, menus, Game Over). */
   nextLevel = -1;
   private drawMask = 0xffff; // g_updateMask while this frame's objects ran (it decides which ones are drawn)
+  /** The title level's screens (title, menus, Game Over, island map); null in other levels. */
+  readonly screens: Screens | null = null;
+  /** The projection distance H the screens set (0: the level's own). */
+  projection = 0;
 
   constructor(
     nsf: Nsf, level: number, goolMap: number[], zoneEids: number[], startZone: number | null, trig: Trig, startPath = 0,
+    carried: Int32Array | null = null,
   ) {
     this.nsf = nsf;
     this.trig = trig;
@@ -162,8 +169,16 @@ export class Gool {
     ram.w32(this.globals, level << 8); // gool_level_init: g[0] = level ID
     // game_globals_init + progress_reset: a new game
     const g = (n: number, v: number) => ram.w32(this.globals + 4 * n, v);
-    g(18, 7); g(19, -1); g(20, 99); g(24, 0x400); g(31, 0x400); g(34, 0xff); g(35, 0xff); g(46, 1); g(47, 1); g(67, 1);
-    g(69, -1); g(113, 1);
+    if (carried) {
+      // the globals live on from the level before (lives, fruit, progress, the map's place); object pointers do not
+      carried.forEach((v, n) => g(n, v >= BASE && v < BASE + (16 << 20) ? 0 : v));
+      g(0, level << 8);
+      // game_loop, on the way to the title level: tries, the checkpoint count and saved items are forgotten
+      if (level === 0x19) for (const [n, v] of [[5, 0], [108, 0], [27, 0], [28, 0], [29, 0], [69, -1]]) g(n, v);
+    } else {
+      g(18, 7); g(19, -1); g(20, 99); g(24, 0x400); g(31, 0x400); g(34, 0xff); g(35, 0xff); g(46, 1); g(47, 1); g(67, 1);
+      g(69, -1); g(113, 1);
+    }
     g(4, 0xffff); g(9, 0xffff); // g_updateMaskNext / g_updateMask: everything runs (bit 2 = the camera follows)
     this.imm = ram.alloc(8);
     this.args = ram.alloc(8 * 32);
@@ -223,6 +238,43 @@ export class Gool {
       }
     }
     this.levelReset(true);
+    if (level === 0x19) {
+      this.screens = new Screens({
+        ram,
+        global: (n) => this.global(n),
+        setGlobal: (n, v) => ram.w32(this.globals + 4 * n, v),
+        killAll: () => this.killAll(),
+        unpause: (notify) => {
+          const pauseObject = this.global(12) | 0;
+          if (notify && this.paused && pauseObject) this.sendEvent(0, pauseObject, 0xc00, 1, this.argBuffer([0]));
+          this.paused = false;
+        },
+        setZone: (zone) => this.camera.start(zone, 0),
+        spawnEntity: (mdat, index) => void this.spawnFromEntity(ram.r32(mdat + 0x18 + 4 * index), this.currentZone, mdat),
+        setProjection: (h) => (this.projection = projectionDistance(h)),
+        progressReset: () => this.progressReset(),
+      });
+      this.screens.start();
+    }
+  }
+
+  /** progress_reset(1) (80026200): the globals of a new game (the title screen calls it). */
+  private progressReset(): void {
+    const g = (n: number, v: number) => this.ram.w32(this.globals + 4 * n, v);
+    g(69, -1); g(108, 0); g(5, 0); g(25, 0); g(26, 0); g(27, 0); g(28, 0); g(29, 0); g(47, 1); g(63, 0); g(72, 0);
+    g(67, 1); g(20, 99); g(46, 1); g(100, 0); g(101, 0); g(113, 1); g(24, this.global(31));
+    // it also clears the 0x200-byte g_entityRecords and calls FUN_8003d1b4; neither is ported
+  }
+
+  /** gool_list_foreach_postorder(gool_object_kill) over every list; in the title level the player goes too. */
+  private killAll(): void {
+    for (let i = 0; i < 8; i++) {
+      for (let o = this.first(this.lists[i]); o; ) {
+        const next = this.ram.r32(o + SIBLING);
+        this.postorder(o, (t) => this.kill(t, false));
+        o = next;
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------------------------- level objects
@@ -312,7 +364,14 @@ export class Gool {
   private entitySpawn(zone: number, index: number): number {
     const ram = this.ram;
     const h = ram.r32(zone + ITEM0);
-    const entity = ram.r32(zone + ITEM0 + 4 * (index + ram.r32(h + 0x204) + ram.r32(h + 0x208)));
+    return this.spawnFromEntity(ram.r32(zone + ITEM0 + 4 * (index + ram.r32(h + 0x204) + ram.r32(h + 0x208))), zone, zone);
+  }
+
+  /**
+   * entity_spawn for one entity of `container` (its zone, or a title screen's MDAT); the object belongs to `zone`.
+   */
+  private spawnFromEntity(entity: number, zone: number, container: number): number {
+    const ram = this.ram;
     if (!entity || ram.u8at(entity + 6) !== 3) return -0xe;
     const type = ram.u8at(entity + 0x12);
     const subtype = ram.u8at(entity + 0x13);
@@ -340,7 +399,7 @@ export class Gool {
     }
     const obj = isCrash ? this.player : this.freeObject(false);
     if (!obj) return -0x16;
-    ram.w32(entity, zone); // the game keeps the entity's zone in its first word (entity_path_eval reads it)
+    ram.w32(entity, container); // the game keeps the entity's zone (or MDAT) in its first word (entity_path_eval reads it)
     this.link(obj, this.lists[isCrash ? 6 : 3]);
     ram.w32(obj + STATUS, 3);
     const r = this.objectInit(obj, type, subtype, 0, 0);
@@ -356,9 +415,10 @@ export class Gool {
     this.copyLight(obj, zone, isCrash);
     if (isCrash) {
       this.crashAlive = true;
-      ram.w32(this.globals + 4 * 17, PLAYING); // the title screen sets this when a game starts
+      // the title screen sets this when a game starts; in the title level the player is a menu or the map's Crash
+      if (this.level !== 0x19) ram.w32(this.globals + 4 * 17, PLAYING);
     }
-    const spawnedCrash = isCrash && !this.checkpoint;
+    const spawnedCrash = isCrash && !this.checkpoint && this.level !== 0x19;
     ram.w32(obj + ENTITY, entity);
     ram.w32(obj + PATH_LEN, ram.u16(entity + 10) << 8);
     if (!(ram.u16(entity + 4) & 1)) {
@@ -452,7 +512,8 @@ export class Gool {
     if (this.nextLevel !== -1) return;
     // Start toggles the pause (not on the title, 2D and special levels, unless g[74] allows it)
     if (this.padPressed & PAD.START && this.crashAlive) this.togglePause();
-    this.cameraYaw = Math.round((yaw / Math.PI) * 2048) & 0xfff;
+    // g[15], the camera's yaw: the viewer's, or in the title level the game camera's (the island map turns with it)
+    this.cameraYaw = this.screens ? this.camera.rotation[1] & 0xfff : Math.round((yaw / Math.PI) * 2048) & 0xfff;
     ram.w32(this.globals + 4 * 15, this.cameraYaw);
     for (let a = 0; a < 3; a++) ram.w32(this.globals + 4 * (37 + a), Math.round(camera[a] * 256));
     if (!this.crashAlive) {
@@ -464,7 +525,7 @@ export class Gool {
     if (!this.zoneReady) this.enterZone(this.currentZone);
     if (this.crashAlive && this.camera.path) {
       if (!this.paused) this.camera.update();
-    } else {
+    } else if (!this.screens) {
       const at = this.crashAlive ? ram.r32(this.player + ZONE) : this.zoneHolding(camera.map((v) => Math.round(v * 256)));
       if (at) this.enterZone(at);
     }
@@ -473,6 +534,7 @@ export class Gool {
     this.solids.length = 0;
     this.drawMask = this.global(9);
     for (let i = 0; i < 8; i++) this.listForeach(this.lists[i], (o) => this.objectUpdate(o, !this.paused));
+    this.screens?.render();
     if (this.nextLevel !== -1) this.broadcastAll(0x2900); // the level is about to close
     if (!this.paused && this.drawMask & 0x1000) this.gameTimer++;
     this.frameEnd();
@@ -670,7 +732,7 @@ export class Gool {
 
   /** Crash's position (world units), heading (4096 = a full turn) and state, or null when he is not in the level. */
   crash(): { position: number[]; heading: number; state: number; grounded: boolean } | null {
-    if (!this.crashAlive) return null;
+    if (!this.crashAlive || this.screens) return null; // the title level's player is a menu or the map's Crash
     const ram = this.ram;
     const o = this.player;
     return {
@@ -724,9 +786,25 @@ export class Gool {
     return out;
   }
 
+  /** The title screen's tile picture to draw this frame (its MDAT entry's EID and scroll), or null. */
+  picture(): { eid: number; scroll: number[] } | null {
+    const p = this.screens?.picture();
+    return p ? { eid: this.ram.r32(p.mdat + 4) >>> 0, scroll: p.scroll } : null;
+  }
+
+  /** The world geometry is drawn this frame (g_updateMask bit 1, game_loop). */
+  worldShown(): boolean {
+    return (this.drawMask & 1) !== 0;
+  }
+
   /** Is this object still alive? */
   alive(id: number): boolean {
     return this.ram.r32(id + TAG) === 1;
+  }
+
+  /** All 256 globals, to carry into the next level. */
+  globalWords(): Int32Array {
+    return Int32Array.from({ length: 256 }, (_, n) => this.global(n));
   }
 
   /** g[n], the game's globals. */
@@ -747,7 +825,7 @@ export class Gool {
 
   /** The game camera's place (world units) and angles (pitch, yaw, roll; 4096 to a turn), once Crash is in the level. */
   gameCamera(): { position: number[]; rotation: number[] } | null {
-    if (!this.crashAlive || !this.camera.path) return null;
+    if ((!this.crashAlive && !this.screens) || !this.camera.path) return null;
     return { position: this.camera.position.map((v) => v / 256), rotation: [...this.camera.rotation] };
   }
 
@@ -921,7 +999,7 @@ export class Gool {
   /** FUN_8001cdd0: kills obj and its children and returns them to the free list. */
   private kill(obj: number, notify: boolean): void {
     const ram = this.ram;
-    if (!obj || obj === this.player || ram.r32(obj + TAG) !== 1) return;
+    if (!obj || (obj === this.player && this.level !== 0x19) || ram.r32(obj + TAG) !== 1) return;
     if (notify) this.sendEvent(0, obj, 0x1a00, 0, 0);
     for (let c = ram.r32(obj + CHILD); c; ) {
       const next = ram.r32(c + SIBLING);
@@ -932,7 +1010,11 @@ export class Gool {
     ram.w32(flags, ram.r32(flags) & ~1);
     ram.w32(obj + TAG, 0);
     ram.w32(obj + STATUS, 0);
-    this.link(obj, this.lists[8]);
+    if (obj !== this.player) this.link(obj, this.lists[8]);
+    else {
+      this.unlink(obj); // g_player = 0
+      this.crashAlive = false;
+    }
   }
 
   private push(obj: number, v: number): void {
@@ -1739,6 +1821,7 @@ export class Gool {
         break;
       case 12:
         if (imm === 9 && pb) this.nextLevel = ram.r32(pb) >> 8; // set_next_level
+        else if (imm === 11) this.progressReset(); // progress_reset(1): Continue after a Game Over (lives back)
         else if (imm === 0) this.checkpointSave(obj, 0);
         else if (imm === 1) this.checkpointRestore();
         else if (imm === 2 && pb) this.link(obj, this.lists[(ram.r32(pb) >>> 8) & 7]);
@@ -2091,9 +2174,11 @@ export class Gool {
     const entity = ram.r32(obj + ENTITY);
     if (!obj || !entity) return -0xe;
     const zone = ram.r32(entity);
-    const shift = ram.r32(zone + 8) === 7 ? 2 : 0;
+    // zone entities are in 4-unit steps from the zone's corner; a title screen's MDAT entities are raw positions
+    const inZone = ram.r32(zone + 8) === 7;
+    const shift = inZone ? 2 : 0;
     const box = ram.r32(zone + ITEM1);
-    const origin = [ram.r32(box), ram.r32(box + 4), ram.r32(box + 8)];
+    const origin = inZone ? [ram.r32(box), ram.r32(box + 4), ram.r32(box + 8)] : [0, 0, 0];
     const count = ram.u16(entity + 10);
     let index = Math.abs(progress) >> 8;
     let frac = progress & 0xff;
