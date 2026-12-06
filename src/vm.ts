@@ -1,7 +1,6 @@
 // GOOL: the game's object scripts. A port of gool_interpret (800201DC) and the object routines around it
 // (spawn, state changes, events, per-frame update, physics, entity paths). Function names are the Ghidra names.
-// World collision is in collision.ts. Left out for now: the player, solid objects, sound, the HUD and anything drawn
-// in screen space.
+// World collision is in collision.ts. Left out for now: sound, pausing, and checkpoints.
 import { boxesTouch, Collision, computedWallTables, type Solid } from "./collision.ts";
 import { entryName, NULL_EID, type Nsf } from "./nsf.ts";
 import { BASE, Ram } from "./ram.ts";
@@ -52,16 +51,33 @@ export interface Trig {
   wallSearch?: Int8Array;
 }
 
+/**
+ * The view the frame is drawn with, for objects that move from the world onto the screen (collected fruit): camera
+ * axes, and the focal length that maps camera space onto the 512 x 240 screen (x = 192 F x / z, y = 120 F y / z).
+ */
+export interface ScreenView {
+  right: number[];
+  up: number[];
+  forward: number[];
+  focal: number;
+}
+
 /** What the renderer needs from one live object. */
 export interface ObjectView {
   id: number; // the object's RAM address (stable while it lives)
-  kind: number; // animation record kind: 1 model, 2 sprite, 5 multi-sprite
+  kind: number; // animation record kind: 1 model, 2 sprite, 4 text, 5 multi-sprite
   record: number; // RAM address of the animation record
   eid: number; // SVTX/CVTX (kind 1) or TPAG
   frame: number;
   position: number[]; // world units
   rotation: number[]; // 4096 = a full turn
   scale: number[]; // 1 = normal; negative x = mirrored
+  /** Drawn in screen space (mode 0x200, the HUD): position x/y are pixels from the centre of the 512 x 240 screen. */
+  screen: boolean;
+  /** Centred text (mode 0x400). */
+  centred: boolean;
+  /** Text (kind 4): the font record's address, and the values on the object's stack that the printf string formats. */
+  text?: { font: number; args: number[] };
 }
 
 export class Gool {
@@ -105,6 +121,8 @@ export class Gool {
   private padPressed = 0;
   private padPrevPressed = 0;
   private cameraYaw = 0;
+  private camera = [0, 0, 0]; // world units
+  private view: ScreenView | null = null;
 
   constructor(nsf: Nsf, level: number, goolMap: number[], zoneEids: number[], startZone: number | null, trig: Trig) {
     this.nsf = nsf;
@@ -157,6 +175,14 @@ export class Gool {
         contact: (a, aBox, b, bBox) => vm.contact(a, aBox, b, bBox),
       },
     );
+    // level_init_objects (80011DD0): the HUD in list 1 — lives (g[7]), fruit (g[6]) and bonus tokens (g[14]); the map
+    // and three other levels have none, and so do the leftover levels without GOOL entries (04)
+    if (![0x19, 0x2d, 0x38, 0x39].includes(level) && (goolMap[4] ?? NULL_EID) !== NULL_EID && goolMap[4]) {
+      for (const [n, subtype] of [[7, 0], [6, 1], [14, 5]]) {
+        const obj = this.spawn(this.lists[1], 4, subtype, 0, 0, false);
+        ram.w32(this.globals + 4 * n, obj < -0xff || obj > 0 ? obj : 0); // RAM addresses are negative as int32; errors are -1..-0xff
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------------------------- level objects
@@ -330,15 +356,27 @@ export class Gool {
         const record = ram.r32(o + ANIM);
         if (record && !(ram.r32(o + MODE) & 0x100) && ram.r32(o + STATUS) === 3) {
           const v = (off: number) => [0, 1, 2].map((a) => ram.r32(o + off + 4 * a));
+          const kind = ram.u8at(record);
+          const mode = ram.r32(o + MODE);
+          let text: ObjectView["text"];
+          if (kind === 4) {
+            // text_draw (8001E7D8): the font is item 5 word (effect >> 8), or the record's own; printf takes 4 stack values
+            const font = ram.r32(o + EFFECT) >>> 8 || ram.r32(record + 8);
+            const sp = ram.r32(o + SP);
+            text = { font: ram.r32(ram.r32(o + ENTRY) + ITEM5) + 4 * font, args: [8, 12, 16, 20].map((d) => ram.r32(sp - d)) };
+          }
           out.push({
             id: o,
-            kind: ram.u8at(record),
+            kind,
             record,
-            eid: ram.eidAt(record + 4),
+            eid: kind === 4 ? 0 : ram.eidAt(record + 4),
             frame: ram.r32(o + ANIM_FRAME) >>> 8,
             position: v(POS).map((x) => x / 256),
             rotation: v(ROT),
             scale: v(SCALE).map((x) => x / 4096),
+            screen: (mode & 0x200) !== 0,
+            centred: (mode & 0x400) !== 0,
+            text,
           });
         }
         visit(ram.r32(o + CHILD));
@@ -350,10 +388,13 @@ export class Gool {
 
   /**
    * One 30 Hz game frame: every object runs its scripts and physics (gool_update_all). `camera` is in world units,
-   * `yaw` in radians (the viewer's), `buttons` the held pad bits (PAD).
+   * `yaw` in radians (the viewer's), `buttons` the held pad bits (PAD), `view` the camera the frame is drawn with
+   * (without it, a level camera looking along -z at that yaw).
    */
-  tick(camera: number[], yaw = 0, buttons = 0): void {
+  tick(camera: number[], yaw = 0, buttons = 0, view: ScreenView | null = null): void {
     const ram = this.ram;
+    this.camera = [...camera];
+    this.view = view;
     // pad_update: up cancels down, left cancels right; "pressed" leaves out L3/R3 (0x600)
     let held = buttons;
     if (held & PAD.UP) held &= ~PAD.DOWN;
@@ -1496,6 +1537,28 @@ export class Gool {
     return [0, 1, 2].map((i) => origin[i] + 16 * Math.trunc(m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2]));
   }
 
+  /**
+   * A world point (x.8) on the 512 x 240 screen through the viewer's camera: pixels from the centre (y up), and a depth
+   * chosen so that the game's size rule (scale × 280 / depth) keeps a sprite the size it had in the world.
+   */
+  private screenPoint(p: number[]): number[] {
+    const yaw = (this.cameraYaw / 2048) * Math.PI;
+    const v = this.view ?? {
+      right: [Math.cos(yaw), 0, -Math.sin(yaw)],
+      up: [0, 1, 0],
+      forward: [-Math.sin(yaw), 0, -Math.cos(yaw)],
+      focal: 1 / Math.tan((25 * Math.PI) / 180),
+    };
+    const rel = p.map((x, i) => x / 256 - this.camera[i]);
+    const dot = (a: number[]) => a[0] * rel[0] + a[1] * rel[1] + a[2] * rel[2];
+    const z = Math.max(1, dot(v.forward));
+    return [
+      Math.round(((192 * v.focal * dot(v.right)) / z) * 256),
+      Math.round(((120 * v.focal * dot(v.up)) / z) * 256),
+      Math.round(((z * 280) / (192 * v.focal)) * 256),
+    ];
+  }
+
   /** Opcode 0x85: vector operations on the object's vectors (a = bits 12-14, b = bits 15-17). */
   private vectorOp(obj: number, w: number): void {
     const ram = this.ram;
@@ -1511,7 +1574,14 @@ export class Gool {
           ram.w32(obj + FLOOR_Y, p[1]);
         }
         break;
-      case 1: // screen position: no screen-space objects here
+      case 1: {
+        // project_to_screen (800249E0): b = a on the screen (x, y up, depth); a scale vector at B shrinks with the depth
+        const out = this.screenPoint(this.vec(va));
+        this.setVec(vb, out);
+        const d = out[2] >> 8;
+        if (pb && ram.r32(pb) && d) for (let i = 0; i < 3; i++) ram.w32(pb + 4 * i, Math.trunc((ram.r32(pb + 4 * i) * 280) / d));
+        break;
+      }
       case 7: // camera space
         this.setVec(vb, [0, 0, 0]);
         break;

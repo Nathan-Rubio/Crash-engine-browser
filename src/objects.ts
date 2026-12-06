@@ -1,7 +1,8 @@
 // Level objects as the GOOL interpreter runs them: models (one cached mesh per animation frame, placed with a matrix
-// each frame) and sprites (camera-facing quads rebuilt each frame).
+// each frame), sprites (camera-facing quads rebuilt each frame), and the screen-space objects of the HUD.
 import { modelWorld } from "./model.ts";
 import type { Nsf } from "./nsf.ts";
+import type { Ram } from "./ram.ts";
 import { rotation, type Gool, type ObjectView } from "./vm.ts";
 import type { World } from "./wgeo.ts";
 
@@ -60,6 +61,134 @@ export function objectSprites(vm: Gool, views: ObjectView[]): Sprite[] {
     }
   }
   return out;
+}
+
+const GLYPH_SIZE = 400; // text_draw_glyphs: glyph quad size unless ~sx / ~sy say otherwise
+const SCREEN_Y = 5 / 8; // the screen-space matrix (8003A144) squashes y by 5/8
+
+/**
+ * Quads of the screen-space objects (mode 0x200, the HUD), in pixels from the centre of the 512 x 240 screen, y up.
+ * The game's matrix for them is the object's scale (shifted down by the size shift, as the quads are shifted up) with
+ * y times 5/8, placed at (pos.x, pos.y) on the screen; their rotation is left out (the HUD does not turn).
+ */
+export function screenSprites(vm: Gool, views: ObjectView[]): Sprite[] {
+  const out: Sprite[] = [];
+  for (const v of views) {
+    if (!v.screen) continue;
+    const shift = sizeShift(v);
+    const [fx, fy] = [0, 1].map((a) => Math.trunc(Math.round(v.scale[a] * 4096) / 2 ** shift) / 4096);
+    let tpag = v.eid;
+    let quads: number[][];
+    if (v.kind === 4 && v.text) {
+      tpag = vm.ram.eidAt(v.text.font + 4);
+      quads = textQuads(vm.ram, v, shift);
+    } else {
+      quads = objectSprites(vm, [v])[0]?.quads ?? [];
+    }
+    out.push({
+      position: [v.position[0], v.position[1], 0],
+      tpag,
+      quads: quads.map(([m, info, x0, y0, x1, y1]) => [m, info, x0 * fx, y0 * fy * SCREEN_Y, x1 * fx, y1 * fy * SCREEN_Y]),
+    });
+  }
+  return out;
+}
+
+/**
+ * Glyph quads of a text object (text_draw 8001E7D8 → text_draw_glyphs 8001E3D4), in its own units: the frame picks a
+ * printf string, formatted with the object's stack values. Font record: [u8 3, u8 0, u16 glyphs, TPAG], then 12 bytes
+ * per character from the space: [RGB + flags (0 = nothing drawn), texture info, s16 advance, s16 baseline offset];
+ * the space's offset is also the line height. Markup: ~n newline, ~pN plural (skips the next character when value N
+ * is 1), ~sxNNN~ / ~syNNN~ size of the next glyph, ~c0 / ~c1 colour.
+ */
+function textQuads(ram: Ram, v: ObjectView, shift: number): number[][] {
+  const { font, args } = v.text!;
+  let p = v.record + 12;
+  for (let n = 0, frame = Math.min(v.frame, Math.max(0, ram.u16(v.record + 2) - 1)); n < frame; ) if (!ram.u8at(p++)) n++;
+  let format = "";
+  for (let c; (c = ram.u8at(p++)); ) format += String.fromCharCode(c);
+  const s = trimEnd(printf(format, args));
+  const up = (x: number) => x * 2 ** shift;
+  const lineHeight = ram.s16(font + 0x12);
+
+  /** Lays the text out from x = start; adds the glyph quads to `out` if given; returns the right edge. */
+  const layout = (start: number, out: number[][] | null): number => {
+    let [x, y, right, i] = [start, 0, 0, 0];
+    const at = (k: number) => (k < s.length ? s.charCodeAt(k) : 0);
+    while (at(i)) {
+      let [sx, sy] = [GLYPH_SIZE, GLYPH_SIZE];
+      let c = at(i);
+      let newline = false;
+      while (c === 0x7e) {
+        const k = at(i + 1);
+        if (k === 0x6e || k === 0x25) {
+          newline = true;
+          break;
+        } else if (k === 0x70) {
+          i += args[at(i + 2) - 0x30] === 1 ? 4 : 3;
+        } else if (k === 0x73) {
+          let j = i + 3;
+          while (at(j) && at(j) !== 0x7e) j++;
+          const n = parseInt(s.slice(i + 3, j), 10) || 0;
+          if (at(i + 2) === 0x78) sx = n;
+          else sy = n;
+          i = j + 1;
+        } else if (k === 0x63) {
+          i += 3; // colour: ~c1 tints with the object's colours, ~c0 leaves the glyph's own; both drawn plainly here
+        } else {
+          i += 2;
+          c = at(i);
+          break;
+        }
+        c = at(i);
+      }
+      if (newline) {
+        // the character after "~n" is skipped too
+        y -= up(lineHeight);
+        x = start;
+        i += 3;
+        continue;
+      }
+      if (!c) break;
+      const g = font + 8 + (c - 32) * 12;
+      const x1 = x + up(sx);
+      const bottom = y + up(ram.s16(g + 10));
+      right = Math.max(right, x1);
+      if (out && c >= 32 && ram.r32(g)) out.push([ram.r32(g), ram.r32(g + 4), x, bottom, x1, bottom - up(sy)]);
+      x += up(ram.s16(g + 8));
+      i++;
+    }
+    return right;
+  };
+  const quads: number[][] = [];
+  layout(v.centred ? -Math.trunc(layout(0, null) / 2) : 0, quads);
+  return quads;
+}
+
+/** text_draw drops trailing spaces, but keeps the first character. */
+function trimEnd(s: string): string {
+  let end = s.length;
+  while (end > 1 && s[end - 1] === " ") end--;
+  return s.slice(0, end);
+}
+
+/** The game's sprintf for the integer conversions its strings use (%d %i %u %x %X %c, flags - and 0, width). */
+export function printf(format: string, args: number[]): string {
+  let next = 0;
+  return format.replace(/%([-0]*)(\d*)(?:\.\d+)?([diuxXcs%])/g, (_, flags: string, width: string, conv: string) => {
+    if (conv === "%") return "%";
+    const v = args[next++] ?? 0;
+    let t =
+      conv === "x" ? (v >>> 0).toString(16) : conv === "X" ? (v >>> 0).toString(16).toUpperCase()
+      : conv === "u" ? String(v >>> 0) : conv === "c" ? String.fromCharCode(v & 0xff) : conv === "s" ? "" : String(v | 0);
+    const w = Number(width) || 0;
+    if (t.length < w) {
+      if (flags.includes("-")) t = t.padEnd(w);
+      else if (flags.includes("0") && conv !== "c") t = t.startsWith("-") ? "-" + t.slice(1).padStart(w - 1, "0") : t.padStart(w, "0");
+      else t = t.padStart(w);
+    }
+    return t;
+  });
 }
 
 /** Sprites as flat quads facing along the camera's right and up axes. */

@@ -45,12 +45,12 @@ decompile cleanly.
 | `src/exe.ts` | tables read from SCUS_949.00 (UV templates, light flicker) |
 | `src/atmosphere.ts` | per-level light animation |
 | `src/ram.ts` | flat PS1-style memory: entries copied in at 0x80000000+ with the game's loaded layout |
-| `src/vm.ts` | GOOL interpreter ported from the game: per-zone spawning (crate stacks included), states, events, bytecode, animation, physics, touch tests between Crash and objects, Crash's pad input and run physics |
+| `src/vm.ts` | GOOL interpreter ported from the game: per-zone spawning (crate stacks included), states, events, bytecode, animation, physics, touch tests between Crash and objects, Crash's pad input and run physics, the HUD objects |
 | `src/gool/decompile.ts` | GOOL decompiler: lifts bytecode into expressions, builds control flow, structures it and prints pseudo-code |
 | `src/gool/names.json` | names the decompiler uses for variables, globals, events, buttons and per-entry states |
 | `src/collision.ts` | collision ported from the game: zone octrees, floor/wall/ceiling steps, solid objects (crates to stand on, object walls, crates hit from below), ray and ground queries |
 | `src/model.ts` | SVTX/CVTX frame + TGEO model to world-style geometry |
-| `src/objects.ts` | turns running objects into model matrices and camera-facing sprites |
+| `src/objects.ts` | turns running objects into model matrices, camera-facing sprites, and the screen-space HUD (sprites and printf text in the game's fonts) |
 | `src/mesh.ts` | world geometry to GPU vertices |
 | `src/viewer.ts` | WebGL2 drawing (palettes, blending, texture animation, fog and light done like the PS1), the chase camera and the fly camera, keyboard and gamepad input |
 | `src/texture.ts` | texture pages: raw preview |
@@ -65,4 +65,4 @@ decompile cleanly.
 
 ## Next
 
-The game's camera paths, HUD, respawning at checkpoints, sound, the game's model lighting, SLST draw order.
+The game's camera paths, the pause screen, respawning at checkpoints, sound, the game's model lighting, SLST draw order.

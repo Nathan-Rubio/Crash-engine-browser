@@ -4,7 +4,7 @@ import { Atmosphere } from "./atmosphere.ts";
 import { readExe, type ExeTables } from "./exe.ts";
 import { buildMesh, STRIDE } from "./mesh.ts";
 import { entryCount, goolMap, loadingBanner, startZone } from "./nsd.ts";
-import { modelFrame, objectSprites, spriteWorlds } from "./objects.ts";
+import { modelFrame, objectSprites, screenSprites, spriteWorlds } from "./objects.ts";
 import { entryName, loadNsf, NULL_EID, TYPES, type Nsf } from "./nsf.ts";
 import { pagePreview } from "./texture.ts";
 import { Viewer } from "./viewer.ts";
@@ -88,6 +88,7 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array): string {
         return model ? build([model]) : null;
       },
       sprites: (views, right, up) => build(spriteWorlds(objectSprites(vm, views), right, up)),
+      hud: (views) => build(spriteWorlds(screenSprites(vm, views), [1, 0, 0], [0, 1, 0])),
     },
     pages: [...nsf.textures.values()],
     uvTemplates: exeTables?.uvTemplates ?? null,

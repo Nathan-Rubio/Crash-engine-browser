@@ -9,6 +9,7 @@ const FRAME = 1 / 30; // the game runs its logic 30 times per second
 const WOBBLE_SIZE = 127;
 const WOBBLE_STEP = 10;
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+const FOCAL = 1 / Math.tan((50 * Math.PI) / 360); // 50 degrees of vertical field of view
 const CHASE_HEIGHT = 500; // the chase camera looks at this point above Crash's feet (world units)
 
 // Play-mode keys → pad bits (keyboard layout codes, so they sit in the same place on any layout)
@@ -150,6 +151,8 @@ export interface LevelObjects {
   model: (eid: number, frame: number) => Mesh | null;
   /** Sprite quads of the sprite objects, facing the given camera axes. */
   sprites: (views: ObjectView[], right: number[], up: number[]) => Mesh;
+  /** Quads of the screen-space objects (the HUD), in pixels from the centre of the 512 x 240 screen. */
+  hud: (views: ObjectView[]) => Mesh;
 }
 
 export class Viewer {
@@ -176,6 +179,8 @@ export class Viewer {
   private models = new Map<string, GpuMesh | null>(); // by "eid:frame"
   private sprites: GpuMesh | null = null;
   private spriteView = ""; // game frame and camera angles the sprite quads were built for
+  private hud: GpuMesh | null = null;
+  private hudFrame = -1; // game frame the HUD quads were built for
   private timer = 0;
   private pending = 0; // seconds not yet turned into game frames
   private readonly wobble = Array.from({ length: 16 }, (_, i) => 16 * i - WOBBLE_SIZE);
@@ -210,10 +215,12 @@ export class Viewer {
 
   load(level: Level): void {
     const gl = this.gl;
-    for (const old of [this.world, this.sprites, ...this.skies.values(), ...this.models.values()]) this.release(old);
+    for (const old of [this.world, this.sprites, this.hud, ...this.skies.values(), ...this.models.values()]) this.release(old);
     this.models.clear();
     this.sprites = null;
     this.spriteView = "";
+    this.hud = null;
+    this.hudFrame = -1;
     gl.deleteTexture(this.pages);
     gl.deleteTexture(this.templates);
     this.level = level;
@@ -301,7 +308,7 @@ export class Viewer {
     this.timer++;
     const objects = this.level?.objects;
     if (objects) {
-      objects.vm.tick(this.position, this.yaw, this.buttons());
+      objects.vm.tick(this.position, this.yaw, this.buttons(), { ...this.axes(), focal: this.screenFocal() });
     }
     this.level?.atmosphere.tick();
     this.wobble.forEach((v, i) => (this.wobble[i] = v + WOBBLE_STEP > WOBBLE_SIZE ? 1 - WOBBLE_SIZE : v + WOBBLE_STEP));
@@ -403,7 +410,7 @@ export class Viewer {
   private matrix(eye: number[]): Float32Array {
     const { right, up, forward } = this.axes();
     const [near, far] = [30, 300000];
-    const f = 1 / Math.tan((50 * Math.PI) / 360);
+    const f = FOCAL;
     const dot = (a: number[]) => a[0] * eye[0] + a[1] * eye[1] + a[2] * eye[2];
     const sx = (f * this.canvas.height) / this.canvas.width;
     const a = (far + near) / (far - near);
@@ -414,12 +421,33 @@ export class Viewer {
     return m;
   }
 
-  private draw(mesh: GpuMesh, eye: number[], model: Float32Array<ArrayBuffer> = IDENTITY): void {
+  /** Focal length that takes camera space onto the PS1 screen as screenMatrix places it (see ScreenView). */
+  private screenFocal(): number {
+    const { width, height } = this.canvas;
+    return (FOCAL * height) / Math.min(height, (width * 3) / 4);
+  }
+
+  /**
+   * The PS1 screen (512 x 240, shown at 4:3) fitted into the canvas, for the screen-space objects: x right and y up in
+   * pixels from its centre.
+   */
+  private screenMatrix(): Float32Array {
+    const { width, height } = this.canvas;
+    const h = Math.min(height, (width * 3) / 4);
+    const m = new Float32Array(16);
+    m[0] = (h * 4) / 3 / 256 / width;
+    m[5] = h / 120 / height;
+    m[10] = 1;
+    m[15] = 1;
+    return m;
+  }
+
+  private draw(mesh: GpuMesh, view: Float32Array, model: Float32Array<ArrayBuffer> = IDENTITY): void {
     const gl = this.gl;
     gl.bindVertexArray(mesh.vao);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, mesh.materials);
-    gl.uniformMatrix4fv(this.uniforms.uMatrix, false, this.matrix(eye));
+    gl.uniformMatrix4fv(this.uniforms.uMatrix, false, view);
     gl.uniformMatrix4fv(this.uniforms.uModel, false, model);
     const group = (g: number, blended: boolean) => {
       const [first, count] = mesh.groups[g];
@@ -494,15 +522,17 @@ export class Viewer {
     gl.uniform1i(u.uEffect, effect === 0x10 ? 0 : effect); // the plain fog renderer leaves the sky alone
     for (const eid of zone?.worlds ?? []) {
       const sky = this.skies.get(eid);
-      if (sky) this.draw(sky, [0, 0, 0]);
+      if (sky) this.draw(sky, this.matrix([0, 0, 0]));
     }
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.uniform1i(u.uEffect, effect);
-    this.draw(this.world, this.position);
+    const eye = this.matrix(this.position);
+    this.draw(this.world, eye);
     if (!this.showObjects) return;
     gl.uniform1i(u.uEffect, 0); // objects have their own lighting in the game; not the world renderer's
     const objects = this.level.objects;
-    const views = objects.vm.views();
+    const all = objects.vm.views();
+    const views = all.filter((v) => !v.screen);
     for (const view of views) {
       if (view.kind !== 1) continue;
       const key = `${view.eid}:${view.frame}`;
@@ -512,16 +542,25 @@ export class Viewer {
         mesh = built ? this.upload(built) : null;
         this.models.set(key, mesh);
       }
-      if (mesh) this.draw(mesh, this.position, modelMatrix(view));
+      if (mesh) this.draw(mesh, eye, modelMatrix(view));
     }
     const key = `${this.timer},${this.yaw},${this.pitch}`;
     if (key !== this.spriteView) {
       const { right, up } = this.axes();
       this.release(this.sprites);
-      this.sprites = this.upload(objects.sprites(views.filter((v) => v.kind !== 1), right, up));
+      this.sprites = this.upload(objects.sprites(views.filter((v) => v.kind === 2 || v.kind === 5), right, up));
       this.spriteView = key;
     }
-    if (this.sprites) this.draw(this.sprites, this.position);
+    if (this.sprites) this.draw(this.sprites, eye);
+    // the HUD, over everything
+    if (this.hudFrame !== this.timer) {
+      this.release(this.hud);
+      this.hud = this.upload(objects.hud(all.filter((v) => v.screen)));
+      this.hudFrame = this.timer;
+    }
+    gl.disable(gl.DEPTH_TEST);
+    this.draw(this.hud!, this.screenMatrix());
+    gl.enable(gl.DEPTH_TEST);
   }
 
   /** Number of objects the interpreter has alive and drawable. */

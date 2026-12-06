@@ -17,8 +17,8 @@
   },
   "globals": {
     "0": "levelId", "1": "screenRequest", "2": "cameraShake", "3": "focusObject", "4": "updateMaskNext",
-    "5": "checkpointCount?", "6": "hudLives", "7": "hudObj0", "9": "updateMask", "10": "altCameraArg",
-    "12": "pauseObject", "13": "hudFruitPos?", "14": "hudObj5", "15": "cameraYaw", "16": "akuAku", "17": "gameMode",
+    "5": "checkpointCount?", "6": "hudFruit", "7": "hudLives", "9": "updateMask", "10": "altCameraArg",
+    "12": "pauseObject", "13": "hudFruitPos?", "14": "hudTokens", "15": "cameraYaw", "16": "akuAku", "17": "gameMode",
     "18": "menuScreen?", "20": "levelProgressIndex", "24": "lives", "25": "savedMask", "26": "savedFruit",
     "27": "savedP6", "28": "savedP8", "29": "savedP7", "30": "zoneFlags", "31": "startLives", "33": "monoSound",
     "34": "soundVolume", "35": "musicVolume", "36": "cameraFocus", "37": "camera.x", "38": "camera.y",
