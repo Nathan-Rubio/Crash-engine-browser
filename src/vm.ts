@@ -1,6 +1,6 @@
 // GOOL: the game's object scripts. A port of gool_interpret (800201DC) and the object routines around it
 // (spawn, state changes, events, per-frame update, physics, entity paths). Function names are the Ghidra names.
-// World collision is in collision.ts. Left out for now: sound, pausing, and checkpoints.
+// World collision is in collision.ts. Left out for now: sound and pausing.
 import { Camera } from "./camera.ts";
 import { boxesTouch, Collision, computedWallTables, type Solid } from "./collision.ts";
 import { entryName, NULL_EID, type Nsf } from "./nsf.ts";
@@ -81,6 +81,18 @@ export interface ObjectView {
   text?: { font: number; args: number[] };
 }
 
+/** g_checkpoint, the part the engine uses: Crash's object +0x80-+0xA0, the camera's zone, path index and progress. */
+interface Checkpoint {
+  crash: number[];
+  zone: number;
+  path: number;
+  progress: number;
+  /** 1 when saved at the level start or after a scripted camera path, 0 by a checkpoint crate (g[108]). */
+  flag: number;
+  /** g[62] when saved (used by the game only after a level reload). */
+  boxes: number;
+}
+
 export class Gool {
   readonly ram: Ram;
   private readonly trig: Trig;
@@ -126,6 +138,9 @@ export class Gool {
   private cameraYaw = 0;
   private eye = [0, 0, 0]; // the viewer's camera, world units
   private view: ScreenView | null = null;
+  /** g_checkpoint (80057974): where Crash comes back after dying (checkpoint_save / checkpoint_restore). */
+  private checkpoint: Checkpoint | null = null;
+  private fade = 0; // black over the screen this frame, 0-1 (frame_end's fade)
 
   constructor(
     nsf: Nsf, level: number, goolMap: number[], zoneEids: number[], startZone: number | null, trig: Trig, startPath = 0,
@@ -144,6 +159,7 @@ export class Gool {
     const g = (n: number, v: number) => ram.w32(this.globals + 4 * n, v);
     g(18, 7); g(19, -1); g(20, 99); g(24, 0x400); g(31, 0x400); g(34, 0xff); g(35, 0xff); g(46, 1); g(47, 1); g(67, 1);
     g(69, -1); g(113, 1);
+    g(4, 0xffff); g(9, 0xffff); // g_updateMaskNext / g_updateMask: everything runs (bit 2 = the camera follows)
     this.imm = ram.alloc(8);
     this.args = ram.alloc(8 * 32);
     this.entityFlags = ram.alloc(4 * 4096);
@@ -190,6 +206,7 @@ export class Gool {
       sin: (a) => this.sin(a),
       cos: (a) => this.cos(a),
       enterZone: (zone) => this.enterZone(zone),
+      save: () => this.checkpointSave(this.player, 1),
     });
     if (this.currentZone) this.camera.start(this.currentZone, startPath);
     // level_init_objects (80011DD0): the HUD in list 1 — lives (g[7]), fruit (g[6]) and bonus tokens (g[14]); the map
@@ -200,6 +217,7 @@ export class Gool {
         ram.w32(this.globals + 4 * n, obj < -0xff || obj > 0 ? obj : 0); // RAM addresses are negative as int32; errors are -1..-0xff
       }
     }
+    this.levelReset(true);
   }
 
   // ---------------------------------------------------------------------------------------------- level objects
@@ -335,6 +353,7 @@ export class Gool {
       this.crashAlive = true;
       ram.w32(this.globals + 4 * 17, PLAYING); // the title screen sets this when a game starts
     }
+    const spawnedCrash = isCrash && !this.checkpoint;
     ram.w32(obj + ENTITY, entity);
     ram.w32(obj + PATH_LEN, ram.u16(entity + 10) << 8);
     if (!(ram.u16(entity + 4) & 1)) {
@@ -344,6 +363,8 @@ export class Gool {
     const p = [0, 0, 0];
     this.pathEval(obj, 0, p);
     for (let a = 0; a < 3; a++) ram.w32(obj + POS + 4 * a, p[a]);
+    // the level's first checkpoint is where Crash starts
+    if (spawnedCrash) this.checkpointSave(obj, 1);
     const item0 = ram.r32(ram.r32(obj + ENTRY) + ITEM0);
     if (ram.r32(item0 + 4) === 0x300) this.link(obj, this.lists[4]);
     if (ram.r32(item0) === 0x22) {
@@ -440,8 +461,125 @@ export class Gool {
     // gool_update_all (8001D5EC)
     this.solids.length = 0;
     for (let i = 0; i < 8; i++) this.listForeach(this.lists[i], (o) => this.objectUpdate(o));
+    this.frameEnd();
     this.frameCount++;
     this.gameTimer++;
+  }
+
+  /**
+   * The game-side part of frame_end (80016E5C): the screen fade, g[106] (positive: fading in from black by g[107] a
+   * frame; below -2: fading out toward black, then -2; -1/-2: black), and g_updateMask = g_updateMaskNext.
+   */
+  private frameEnd(): void {
+    const g = (n: number) => this.ram.r32(this.globals + 4 * n) | 0;
+    let fade = g(106);
+    let black = 0;
+    if (fade > 0) {
+      fade -= g(107);
+      black = fade;
+    } else if (fade < -2) {
+      fade += g(107);
+      black = fade + 0x100;
+      if (fade === 0 && !(g(9) & 0x200000)) fade = -2;
+    } else if (fade < 0) {
+      fade = -1;
+      black = 0x100;
+    }
+    this.ram.w32(this.globals + 4 * 106, fade);
+    this.fade = Math.max(0, Math.min(0x100, black)) / 0x100;
+    this.ram.w32(this.globals + 4 * 9, g(4));
+  }
+
+  /** How dark the screen fade makes the picture this frame: 0 none, 1 black. */
+  screenFade(): number {
+    return this.fade;
+  }
+
+  // ---------------------------------------------------------------------------------------------- checkpoints
+
+  /**
+   * checkpoint_save (80026460; GOOL 0x1C sub 12 / 0, a checkpoint crate opening; also Crash's first spawn and the end of
+   * a scripted camera path, with `flag` 1): Crash's place (the crate's, or g[102-104] once a checkpoint crate is
+   * set), unturned, and the camera's zone, path and progress. Not in bonus rounds (zone flag 0x2000).
+   */
+  private checkpointSave(obj: number, flag: number): void {
+    const ram = this.ram;
+    const zone = this.camera.zone || this.currentZone;
+    if (!zone || ram.r32(ram.r32(zone + ITEM0) + 0x2fc) & 0x2000) return;
+    const crash = Array.from({ length: 9 }, (_, i) => ram.r32(this.player + POS + 4 * i));
+    if (!(ram.r32(obj + MODE) & 0x200)) for (let a = 0; a < 3; a++) crash[a] = ram.r32(obj + POS + 4 * a);
+    const entity = this.global(69) | 0;
+    if (entity !== -1 && entity !== 0) for (let a = 0; a < 3; a++) crash[a] = this.global(102 + a);
+    crash[3] = crash[4] = crash[5] = 0;
+    this.checkpoint = { crash, zone, path: this.camera.pathIndex(), progress: this.camera.progress, flag, boxes: this.global(62) };
+  }
+
+  /**
+   * checkpoint_restore (80026650; GOOL 0x1C sub 12 / 1, at the end of every death state, before the warp-in): every
+   * object hears event 0x13, the zones around are emptied, the camera goes back to the checkpoint's path with flags 1
+   * (every entity may spawn again: broken crates come back), and Crash goes back to the checkpoint's place. Restoring
+   * the entity flags and the box count only happens after a level reload, which the engine never needs.
+   */
+  private checkpointRestore(): void {
+    const ram = this.ram;
+    const cp = this.checkpoint;
+    if (!cp || !this.crashAlive) return;
+    const g = (n: number, v: number) => ram.w32(this.globals + 4 * n, v);
+    g(60, 0);
+    for (let i = 0; i < 8; i++) {
+      for (let o = this.first(this.lists[i]); o; ) {
+        const next = ram.r32(o + SIBLING);
+        this.postorder(o, (t) => this.broadcastTo(t, 0, 0x1300, 0, 0, 0));
+        o = next;
+      }
+    }
+    if (this.zoneReady && this.currentZone) {
+      for (const n of this.world.neighbours(this.currentZone)) {
+        if (!(this.zoneFlags(n) & 1)) continue;
+        this.despawnZone(n);
+        this.setZoneFlags(n, this.zoneFlags(n) & ~3);
+      }
+    }
+    this.zoneReady = false; // g_currentZone = 0: the checkpoint's zone is entered as a first zone, everything in place
+    // camera_set_path with flags & 1: entity flags 2 (gone) and 4 are cleared
+    for (let i = 0; i < 4096; i++) ram.w32(this.entityFlags + 4 * i, ram.r32(this.entityFlags + 4 * i) & ~6);
+    this.camera.restart(cp.zone, cp.path, cp.progress);
+    if (!this.zoneReady) this.enterZone(cp.zone);
+    const o = this.player;
+    cp.crash.forEach((v, i) => ram.w32(o + POS + 4 * i, v));
+    ram.w32(o + ZONE, this.currentZone);
+    ram.w32(o + FRAME_LANDED, 0);
+    this.setVec(o + VEL, [0, 0, 0]);
+    ram.w32(o + SPEED, 0);
+    ram.w32(o + HEADING, ram.r32(o + ROT + 4));
+    const collider = ram.r32(o + COLLIDER);
+    if (collider) {
+      ram.w32(collider + COLLIDER, 0);
+      ram.w32(o + COLLIDER, 0);
+    }
+    this.gameTimer = 0;
+    g(2, 0);
+    g(4, 0xffff);
+    g(5, this.global(5) + 0x100); // tries; Ripper Roo skips his intro once it is set
+    g(108, cp.flag ? 0 : this.global(108) + 0x100);
+    this.levelReset(false);
+  }
+
+  /**
+   * FUN_800262dc: the resets shared by the level start (level_init_objects, `start`) and checkpoint_restore. At the
+   * start some levels also get an object of their own in list 3. The screen fades in from black.
+   */
+  private levelReset(start: boolean): void {
+    const g = (n: number, v: number) => this.ram.w32(this.globals + 4 * n, v);
+    const own: Record<number, [number, number]> = { 5: [9, 4], 0x14: [0x17, 6], 0x16: [0x17, 6], 0x17: [0x27, 4], 0x22: [0x35, 0xd], 0x2e: [0x35, 0xd] };
+    if (start && own[this.level]) {
+      const obj = this.spawn(this.lists[3], own[this.level][0], own[this.level][1], 0, 0, true);
+      if (this.level === 0x17) g(8, obj < -0xff || obj > 0 ? obj : 0);
+    }
+    if (![5, 0xe, 0x14, 0x16, 0x17, 0x22, 0x2e, 0x28, 0x2a].includes(this.level)) g(8, 0);
+    g(67, 1); g(62, 0); g(65, 0); g(66, 0); g(76, 0); g(74, 0);
+    g(107, 0x20);
+    if ((this.global(17) | 0) !== 0x600) g(106, 0x120);
   }
 
   /** Crash's position (world units), heading (4096 = a full turn) and state, or null when he is not in the level. */
@@ -1512,7 +1650,9 @@ export class Gool {
         }
         break;
       case 12:
-        if (imm === 2 && pb) this.link(obj, this.lists[(ram.r32(pb) >>> 8) & 7]);
+        if (imm === 0) this.checkpointSave(obj, 0);
+        else if (imm === 1) this.checkpointRestore();
+        else if (imm === 2 && pb) this.link(obj, this.lists[(ram.r32(pb) >>> 8) & 7]);
         else if (imm === 8) {
           const p = this.vec(link + POS), q = this.vec(pb);
           const dx = (p[0] - q[0]) >> 8, dz = (p[2] - q[2]) >> 8;

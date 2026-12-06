@@ -45,9 +45,11 @@ for (const id of ids.sort()) {
       states.add(vm.crash()!.state);
     }
   };
-  // the level-start warp-in (state 40) ends in idle (state 1)
+  // the level-start warp-in (state 40) ends in idle (state 1); a scripted camera intro (boss levels) keeps the controls
+  // off until it hands over (g[17] = 0x100)
   let waited = 0;
-  for (; waited < 150 && !(waited > 10 && vm.crash()!.state === 1 && vm.crash()!.grounded); waited++) run(1, 0);
+  const ready = () => vm.crash()!.state === 1 && vm.crash()!.grounded && vm.global(17) === 0x100;
+  for (; waited < 600 && !(waited > 10 && ready()); waited++) run(1, 0);
   const rest = vm.crash()!;
   // jump in place: X pressed on one frame and held for a few
   let peak = -Infinity;

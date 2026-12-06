@@ -19,11 +19,13 @@ export interface CameraHost {
   cos(a: number): number;
   /** Zone switch (despawns the zones left behind, marks the new neighbours for spawning). */
   enterZone(zone: number): void;
+  /** checkpoint_save(player, &g_checkpoint, 1), when a scripted path hands over to the next one. */
+  save(): void;
 }
 
 const ITEM0 = 0x10, ITEM1 = 0x14;
 const POS = 0x80, V56 = 0x140;
-const G_GAME_MODE = 17, G_LEVEL_DONE_FRAME = 65;
+const G_UPDATE_MASK = 9, G_GAME_MODE = 17, G_LEVEL_DONE_FRAME = 65;
 const PLAYING = 0x100;
 
 // camera path header
@@ -78,6 +80,20 @@ export class Camera {
     if (path) this.setPath(zone, path, 0);
   }
 
+  /** Back to a checkpoint (checkpoint_restore): path `index` of `zone` at `progress`, entering the zone afresh. */
+  restart(zone: number, index: number, progress: number): void {
+    const path = this.pathOf(zone, index);
+    this.zone = 0;
+    if (path) this.setPath(zone, path, progress);
+  }
+
+  /** Index of the current path in its zone (checkpoint_save keeps this). */
+  pathIndex(): number {
+    const count = this.ram.r32(this.ram.r32(this.zone + ITEM0) + 0x208);
+    for (let i = 0; i < count; i++) if (this.pathOf(this.zone, i) === this.path) return i;
+    return 0;
+  }
+
   /**
    * After a teleport (tests, debugging): the camera point nearest to where it would follow Crash from, on any path of
    * the given zones. The game itself only moves the camera along paths and links (and from checkpoints).
@@ -107,6 +123,10 @@ export class Camera {
     const ram = this.ram;
     const player = this.host.player();
     if (!player || !this.path) return;
+    // g_updateMask: 0x10000 = camera_focus_object (death close-ups, boss intros; not ported, the camera holds still);
+    // without bit 2 the camera stays where it is (Crash falling to his death)
+    const mask = this.host.global(G_UPDATE_MASK);
+    if (mask & 0x10000 || !(mask & 2)) return;
     switch (ram.s16(this.path + MODE)) {
       case 0:
         this.host.setGlobal(G_GAME_MODE, PLAYING);
@@ -225,6 +245,7 @@ export class Camera {
       const next = this.linkPath(this.path, 0);
       const progress = ram.u8at(this.path + 0x0f) & 1 ? 0 : (this.count(next.path) - 1) * 256;
       this.setPath(next.zone, next.path, progress);
+      if (!(this.zoneFlags(this.zone) & 0x1000)) this.host.save();
       if (!skip) return;
       const mode = ram.s16(this.path + MODE);
       if (mode !== 1 && mode !== 3) return;

@@ -193,6 +193,7 @@ export class Viewer {
   private readonly wobble = Array.from({ length: 16 }, (_, i) => 16 * i - WOBBLE_SIZE);
   private readonly keys = new Set<string>();
   private lastTime = 0;
+  private fadeShown = 0; // the game's screen fade as last applied to the canvas
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -317,6 +318,12 @@ export class Viewer {
     const objects = this.level?.objects;
     if (objects) {
       objects.vm.tick(this.position, this.yaw, this.buttons(), { ...this.axes(), focal: this.screenFocal() });
+      // the game's fade to and from black (deaths, respawns); the bars around the 4:3 view are black anyway
+      const fade = objects.vm.screenFade();
+      if (fade !== this.fadeShown) {
+        this.canvas.style.filter = fade ? `brightness(${1 - fade})` : "";
+        this.fadeShown = fade;
+      }
     }
     this.level?.atmosphere.tick();
     this.wobble.forEach((v, i) => (this.wobble[i] = v + WOBBLE_STEP > WOBBLE_SIZE ? 1 - WOBBLE_SIZE : v + WOBBLE_STEP));

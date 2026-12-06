@@ -19,6 +19,10 @@ by dragging (or with the right stick) and zoom with the wheel; **Free camera** f
 Shift faster) while Crash waits until you switch back. The view is always 4:3, the PS1 screen's shape, with black bars
 around it on wider windows.
 
+Dying works as in the game: the screen fades to black, Crash loses a life and warps back in at the last checkpoint crate
+he opened (or the level start), and the crates broken since come back. There is no Game Over screen yet: with no lives
+left he keeps coming back.
+
 The Scripts tab shows the level's GOOL scripts decompiled into readable pseudo-code, one object type at a time.
 
 ## GOOL decompiler
@@ -49,7 +53,7 @@ decompile cleanly.
 | `src/atmosphere.ts` | per-level light animation |
 | `src/camera.ts` | the game's camera ported: camera paths and their links between zones, scripted paths, the follow camera's look-ahead/pan/height/distance offsets and nearest-point search |
 | `src/ram.ts` | flat PS1-style memory: entries copied in at 0x80000000+ with the game's loaded layout |
-| `src/vm.ts` | GOOL interpreter ported from the game: per-zone spawning (crate stacks included), states, events, bytecode, animation, physics, touch tests between Crash and objects, Crash's pad input and run physics, the HUD objects |
+| `src/vm.ts` | GOOL interpreter ported from the game: per-zone spawning (crate stacks included), states, events, bytecode, animation, physics, touch tests between Crash and objects, Crash's pad input and run physics, the HUD objects, checkpoints (save, restore after a death), the screen fade |
 | `src/gool/decompile.ts` | GOOL decompiler: lifts bytecode into expressions, builds control flow, structures it and prints pseudo-code |
 | `src/gool/names.json` | names the decompiler uses for variables, globals, events, buttons and per-entry states |
 | `src/collision.ts` | collision ported from the game: zone octrees, floor/wall/ceiling steps, solid objects (crates to stand on, object walls, crates hit from below), ray and ground queries |
@@ -69,4 +73,5 @@ decompile cleanly.
 
 ## Next
 
-Camera path modes 7 and 8 and the death close-up camera, the pause screen, respawning at checkpoints, sound, the game's model lighting, SLST draw order.
+Camera path modes 7 and 8 and the focus camera (death close-ups, boss intros), the pause screen, Game Over and the
+memory card save, sound, the game's model lighting, SLST draw order.
