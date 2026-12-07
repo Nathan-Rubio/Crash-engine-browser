@@ -70,14 +70,19 @@ decompile cleanly.
 | `src/texture.ts` | texture pages: raw preview |
 | `src/levels.ts` | level ID to name table |
 | `src/main.ts` | the page: folder picker, level list, level summary, Scripts tab |
+| `src/audio/spu.ts` | software SPU: VAG ADPCM voices, ADSR envelopes, 44100 Hz mix (no reverb) |
+| `src/audio/music.ts` | level music: VAB instruments, SEP sequences, a libsnd-style sequencer |
+| `src/audio/sound.ts` | the game's sound code: GOOL 0x8C / 0x8D sound effect voices, pan, fades, music per zone |
+| `src/audio/host.ts`, `worklet.ts`, `output.ts` | the SPU and sequencer in an AudioWorklet, started by the first click or key |
 | `tools/decompile.ts` | GOOL decompiler command line (see above) |
 | `test/dump.ts` | prints a digest of every entry, to compare with the Python tools |
 | `test/vm.ts` | runs the interpreter on every level without a browser: `node test/vm.ts <extracted folder> [level ids]` |
 | `test/collision.ts` | drops and walks a probe at Crash's start in every level: `node test/collision.ts <extracted folder> [level ids]` |
 | `test/touch.ts` | Crash against crates (landing, spinning) and fruit in every level: `node test/touch.ts <extracted folder> [level ids]` |
 | `test/player.ts` | plays Crash in every level (jump, run, spin) with a scripted pad: `node test/player.ts <extracted folder> [level ids]` |
+| `test/sound.ts` | plays every level with sound and reports music and effects: `node test/sound.ts <extracted folder> [level ids] [--wav <level>]` |
 
 ## Next
 
 The focus camera (death close-ups, boss intros), demo playback (the title plays recorded demos when left alone; in the
-engine Crash just stands in them), memory card saves and passwords, sound, the game's model lighting, SLST draw order.
+engine Crash just stands in them), memory card saves and passwords, SPU reverb, SLST draw order.

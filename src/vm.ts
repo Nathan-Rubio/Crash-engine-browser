@@ -1,6 +1,7 @@
 // GOOL: the game's object scripts. A port of gool_interpret (800201DC) and the object routines around it
 // (spawn, state changes, events, per-frame update, physics, entity paths). Function names are the Ghidra names.
-// World collision is in collision.ts. Left out for now: sound.
+// World collision is in collision.ts; sound in audio/sound.ts.
+import type { Sound } from "./audio/sound.ts";
 import { Camera } from "./camera.ts";
 import { boxesTouch, Collision, computedWallTables, type Solid } from "./collision.ts";
 import { entryName, NULL_EID, type Nsf } from "./nsf.ts";
@@ -155,6 +156,8 @@ export class Gool {
   private cameraYaw = 0;
   private eye = [0, 0, 0]; // the viewer's camera, world units
   private view: ScreenView | null = null;
+  /** Where the sound opcodes go; null = no sound (as the game with sound off). */
+  sound: Sound | null = null;
   /** g_checkpoint (80057974): where Crash comes back after dying (checkpoint_save / checkpoint_restore). */
   private checkpoint: Checkpoint | null = null;
   private fade = 0; // black over the screen this frame, 0-1 (frame_end's fade)
@@ -560,6 +563,7 @@ export class Gool {
     this.screens?.render();
     if (this.nextLevel !== -1) this.broadcastAll(0x2900); // the level is about to close
     if (!this.paused && this.drawMask & 0x1000) this.gameTimer++;
+    this.sound?.frame();
     this.frameEnd();
     this.frameCount++;
   }
@@ -585,6 +589,7 @@ export class Gool {
     const g74 = this.global(74) | 0;
     if (([0x19, 0x2d, 0x38].includes(this.level) || g74 === -1) && g74 < 1) return;
     this.paused = !this.paused;
+    this.sound?.pause(this.paused);
     const pauseObject = this.global(12) | 0;
     if (!this.paused) {
       if (pauseObject) {
@@ -823,6 +828,34 @@ export class Gool {
   /** g_gameTimer: frames of unpaused play, the clock of the world's texture animations. */
   timer(): number {
     return this.gameTimer;
+  }
+
+  /** The MIDI entry (EID) the current zone plays (zone header +0x304; NULL_EID for none), or 0 without a zone. */
+  musicRef(): number {
+    const zone = this.camera.zone || this.currentZone;
+    if (!zone || !this.zoneReady) return 0;
+    const ref = this.ram.r32(this.ram.r32(zone + ITEM0) + 0x304);
+    // a resolved reference points at the entry, whose EID is at +4
+    return ref & 1 ? ref : ref < 0 ? this.ram.r32(ref + 4) : NULL_EID;
+  }
+
+  /** A world point (x.8) in the camera's space (x.8): x right, y up, z forward (FUN_800248A0, for the sound's pan). */
+  viewPoint(p: number[]): number[] {
+    const v = this.view ?? this.defaultView();
+    const rel = p.map((x, i) => x / 256 - this.eye[i]);
+    const dot = (a: number[]) => a[0] * rel[0] + a[1] * rel[1] + a[2] * rel[2];
+    return [v.right, v.up, v.forward].map((a) => Math.round(dot(a) * 256));
+  }
+
+  /** The level camera the viewer stands for when it gives no view: looking along -z, turned by the yaw. */
+  private defaultView(): ScreenView {
+    const yaw = (this.cameraYaw / 2048) * Math.PI;
+    return {
+      right: [Math.cos(yaw), 0, -Math.sin(yaw)],
+      up: [0, 1, 0],
+      forward: [-Math.sin(yaw), 0, -Math.cos(yaw)],
+      focal: 1 / Math.tan((25 * Math.PI) / 180),
+    };
   }
 
   /** EID of the zone the camera is in (g_currentZone), or 0. */
@@ -1731,15 +1764,26 @@ export class Gool {
           }
           break;
         }
-        case 0x8c: // play a sound
-          this.src(obj, A);
-          this.src(obj, B);
-          ram.w32(obj + SOUND, -2);
+        case 0x8c: {
+          // sound_play: sample entry *B at volume (s16) *A (A is bits 12-23, read first); the handle goes to +0x14C
+          const volume = this.src(obj, A);
+          const sample = this.src(obj, B);
+          ram.w32(obj + SOUND, this.sound ? this.sound.play(obj, ram.r32(sample), ram.s16(volume)) : 0);
           break;
-        case 0x8d: // sound voice control
-          this.src(obj, B);
-          if ((w >>> 12) & 0x3f) this.varRef(obj, (w >>> 12) & 0x3f, false);
+        }
+        case 0x8d: {
+          // sound_control: what (bits 20-23, 15 = stop) on the sound in variable bits 12-17 (0 = the next sound, 0x1F =
+          // popped), with the value at operand bits 0-11; bit 18 = stop when the fades end, bit 19 = fade to the value
+          const at = this.src(obj, B);
+          const k = (w >>> 12) & 0x3f;
+          const target = k ? ram.r32(this.varRef(obj, k, false)) : 0;
+          let op = (w >>> 20) & 0xf;
+          if (op === 15) op = 0x80000000;
+          if (w & 0x40000) op |= 0x40000000;
+          if (w & 0x80000) op |= 0x20000000;
+          this.sound?.control(target, op >>> 0, at, obj);
           break;
+        }
         case 0x8e: this.collision(obj, w); break;
         default:
           this.faults++;
@@ -1886,6 +1930,8 @@ export class Gool {
       case 12:
         if (imm === 9 && pb) this.nextLevel = ram.r32(pb) >> 8; // set_next_level
         else if (imm === 11) this.progressReset(); // progress_reset(1): Continue after a Game Over (lives back)
+        else if (imm === 5) this.sound?.musicFadeOut();
+        else if (imm === 6 && pb) this.sound?.musicVariant(ram.r32(pb)); // Aku Aku's tune (value 3 << 8) or back
         else if (imm === 0) this.checkpointSave(obj, 0);
         else if (imm === 1) this.checkpointRestore();
         else if (imm === 2 && pb) this.link(obj, this.lists[(ram.r32(pb) >>> 8) & 7]);
@@ -1947,13 +1993,7 @@ export class Gool {
    * chosen so that the game's size rule (scale × 280 / depth) keeps a sprite the size it had in the world.
    */
   private screenPoint(p: number[]): number[] {
-    const yaw = (this.cameraYaw / 2048) * Math.PI;
-    const v = this.view ?? {
-      right: [Math.cos(yaw), 0, -Math.sin(yaw)],
-      up: [0, 1, 0],
-      forward: [-Math.sin(yaw), 0, -Math.cos(yaw)],
-      focal: 1 / Math.tan((25 * Math.PI) / 180),
-    };
+    const v = this.view ?? this.defaultView();
     const rel = p.map((x, i) => x / 256 - this.eye[i]);
     const dot = (a: number[]) => a[0] * rel[0] + a[1] * rel[1] + a[2] * rel[2];
     const z = Math.max(1, dot(v.forward));

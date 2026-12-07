@@ -16,3 +16,5 @@ SCUS_*
 extracted/
 # decompiled GOOL scripts are derived from game data
 *.gool
+# audio rendered from game data (test/sound.ts --wav)
+*.wav

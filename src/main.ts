@@ -1,3 +1,4 @@
+import { AudioOutput } from "./audio/output.ts";
 import { decompileLevel, type Decompiled, type GoolSource } from "./gool/decompile.ts";
 import { LEVEL_NAMES } from "./levels.ts";
 import { Atmosphere } from "./atmosphere.ts";
@@ -40,6 +41,8 @@ let scripts: {
 } | null = null;
 /** Tables from SCUS_949.00. Without them the world is drawn with vertex colours only. */
 let exeTables: ExeTables | null = null;
+/** Sound effects and music; the browser lets them start at the first click or key press. */
+const audio = new AudioOutput();
 
 const hex = (n: number) => n.toString(16).toUpperCase().padStart(2, "0");
 const bytes = async (f: File) => new Uint8Array(await f.arrayBuffer());
@@ -81,6 +84,8 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array, carried: Int32Array | 
     id === 0x19 ? (reached: (node: number) => boolean) => new Map(solid.map(([eid, w]) => [eid, build([withNodes(w, reached)])])) : undefined;
   const vm = new Gool(nsf, id, goolMap(nsd), [...zones.keys()], startZone(nsd), exeTables ?? computedTrig(), startPath(nsd), carried);
   running = vm;
+  audio.sound.start(nsf, id, vm);
+  vm.sound = audio.sound;
   const spawned = vm.spawnEntities();
   if (!viewer) {
     viewer = new Viewer($<HTMLCanvasElement>("view"));
@@ -298,6 +303,9 @@ $("effects").addEventListener("change", (e) => {
 });
 $("objects").addEventListener("change", (e) => {
   if (viewer) viewer.showObjects = (e.target as HTMLInputElement).checked;
+});
+$("sound").addEventListener("change", (e) => {
+  audio.enabled = (e.target as HTMLInputElement).checked;
 });
 $("reset").addEventListener("click", () => {
   if (viewer && start) viewer.moveTo(start);
