@@ -15,6 +15,8 @@ export interface World {
   texturePages: number[];
   /** Pairs: [RGB + flags, texture info]. */
   materials: Uint32Array;
+  /** Item 3 (the island map's worlds): polygons that animate only once a map node is reached (the level circles). */
+  nodeGroups?: { node: number; polys: number[] }[];
 }
 
 export interface WorldPoly {
@@ -65,6 +67,19 @@ export function decodeWgeo(items: Uint8Array[]): World {
     });
   }
 
+  // item 3: u16 count, then entries: 0x8000 | node starts a group, anything else is a polygon index
+  const nodeGroups: { node: number; polys: number[] }[] = [];
+  if (items.length > 3 && items[3].length >= 2) {
+    const g = view(items[3]);
+    let group = { node: -1, polys: [] as number[] };
+    nodeGroups.push(group);
+    for (let i = 0; i < Math.min(g.getUint16(0, true), (items[3].length >> 1) - 1); i++) {
+      const x = g.getUint16(2 + 2 * i, true);
+      if (x & 0x8000) nodeGroups.push((group = { node: x & 0xfff, polys: [] }));
+      else if (x < polyCount) group.polys.push(x);
+    }
+  }
+
   return {
     origin: [h.getInt32(0, true), h.getInt32(4, true), h.getInt32(8, true)],
     sky: flags === 1,
@@ -74,5 +89,20 @@ export function decodeWgeo(items: Uint8Array[]): World {
     polys,
     texturePages: Array.from({ length: pageCount }, (_, i) => u32(0x20 + 4 * i)),
     materials: Uint32Array.from({ length: matCount }, (_, i) => u32(0x40 + 4 * i)),
+    nodeGroups,
   };
+}
+
+/**
+ * FUN_8001A460 (from world_setup_frame on the island map): each node group's polygons get frame mask 0xF (animating)
+ * when the node is reached, else none (frame 0, still). Returns `world` itself when it has no groups.
+ */
+export function withNodes(world: World, reached: (node: number) => boolean): World {
+  if (!world.nodeGroups?.length) return world;
+  const polys = world.polys.slice();
+  for (const { node, polys: list } of world.nodeGroups) {
+    const frameMask = reached(node) ? 0xf : 0;
+    for (const i of list) polys[i] = { ...polys[i], frameMask };
+  }
+  return { ...world, polys };
 }

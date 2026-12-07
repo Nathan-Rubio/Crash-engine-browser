@@ -10,7 +10,7 @@ import { decodePicture } from "./screens.ts";
 import { pagePreview } from "./texture.ts";
 import { type CameraMode, Viewer } from "./viewer.ts";
 import { computedTrig, Gool } from "./vm.ts";
-import { decodeWgeo, type World } from "./wgeo.ts";
+import { decodeWgeo, withNodes, type World } from "./wgeo.ts";
 import { decodeZone, type CameraPoint } from "./zones.ts";
 
 interface LevelFiles {
@@ -76,6 +76,9 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array, carried: Int32Array | 
   const build = (list: World[]) => buildMesh(list, layers, exeTables !== null);
   const world = build([...worlds.values()].filter((w) => !w.sky));
   const skies = new Map([...worlds].filter(([, w]) => w.sky).map(([eid, w]) => [eid, build([w])]));
+  const solid = [...worlds].filter(([, w]) => !w.sky);
+  const worldParts =
+    id === 0x19 ? (reached: (node: number) => boolean) => new Map(solid.map(([eid, w]) => [eid, build([withNodes(w, reached)])])) : undefined;
   const vm = new Gool(nsf, id, goolMap(nsd), [...zones.keys()], startZone(nsd), exeTables ?? computedTrig(), startPath(nsd), carried);
   running = vm;
   const spawned = vm.spawnEntities();
@@ -89,6 +92,8 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array, carried: Int32Array | 
     world,
     skies,
     zones: [...zones.values()],
+    zonesByEid: zones,
+    worldParts,
     projection: projection(nsd),
     objects: {
       vm,

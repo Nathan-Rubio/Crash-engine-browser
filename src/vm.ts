@@ -79,8 +79,13 @@ export interface ObjectView {
   screen: boolean;
   /** Centred text (mode 0x400). */
   centred: boolean;
-  /** Text (kind 4): the font record's address, and the values on the object's stack that the printf string formats. */
-  text?: { font: number; args: number[] };
+  /** +0x138: added to the ordering-table slot of each of a model's polygons (model_render's base, FUN_80018964). */
+  orderBias: number;
+  /**
+   * Text (kind 4): the font record's address, the values on the object's stack that the printf string formats, and the
+   * object's corner colours (+0x48: s16 RGB for the top-left, top-right, bottom-left and bottom-right corners, 0x100 = 1).
+   */
+  text?: { font: number; args: number[]; colors: number[] };
 }
 
 /** g_checkpoint, the part the engine uses: Crash's object +0x80-+0xA0, the camera's zone, path index and progress. */
@@ -466,7 +471,11 @@ export class Gool {
             // text_draw (8001E7D8): the font is item 5 word (effect >> 8), or the record's own; printf takes 4 stack values
             const font = ram.r32(o + EFFECT) >>> 8 || ram.r32(record + 8);
             const sp = ram.r32(o + SP);
-            text = { font: ram.r32(ram.r32(o + ENTRY) + ITEM5) + 4 * font, args: [8, 12, 16, 20].map((d) => ram.r32(sp - d)) };
+            text = {
+              font: ram.r32(ram.r32(o + ENTRY) + ITEM5) + 4 * font,
+              args: [8, 12, 16, 20].map((d) => ram.r32(sp - d)),
+              colors: Array.from({ length: 12 }, (_, i) => ram.s16(o + 0x48 + 2 * i)),
+            };
           }
           out.push({
             id: o,
@@ -479,6 +488,7 @@ export class Gool {
             scale: v(SCALE).map((x) => x / 4096),
             screen: (mode & 0x200) !== 0,
             centred: (mode & 0x400) !== 0,
+            orderBias: ram.r32(o + 0x138) | 0,
             text,
           });
         }
@@ -795,6 +805,26 @@ export class Gool {
   /** The world geometry is drawn this frame (g_updateMask bit 1, game_loop). */
   worldShown(): boolean {
     return (this.drawMask & 1) !== 0;
+  }
+
+  /** g_gameTimer: frames of unpaused play, the clock of the world's texture animations. */
+  timer(): number {
+    return this.gameTimer;
+  }
+
+  /** EID of the zone the camera is in (g_currentZone), or 0. */
+  zoneEid(): number {
+    const zone = this.camera.zone || this.currentZone;
+    return zone ? this.ram.r32(zone + 4) >>> 0 : 0;
+  }
+
+  /**
+   * The map nodes the level circles light up for (FUN_8001A460 with g[73] and g[75]): node n < 32 by bit n of g[73],
+   * the others by g[75]; node -1 is bit 31.
+   */
+  nodeReached(node: number): boolean {
+    const word = node < 32 ? this.global(73) : this.global(75);
+    return ((word >>> ((node < 32 ? node : node - 32) & 31)) & 1) !== 0;
   }
 
   /** Is this object still alive? */

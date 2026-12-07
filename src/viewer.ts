@@ -7,8 +7,6 @@ import { PAD, type Gool, type ObjectView } from "./vm.ts";
 import type { CameraPoint, Zone } from "./zones.ts";
 
 const FRAME = 1 / 30; // the game runs its logic 30 times per second
-const WOBBLE_SIZE = 127;
-const WOBBLE_STEP = 10;
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const FOCAL = 1 / Math.tan((50 * Math.PI) / 360); // 50 degrees of vertical field of view
 const CHASE_HEIGHT = 500; // the chase camera looks at this point above Crash's feet (world units)
@@ -45,6 +43,8 @@ uniform vec2 uFog;             // start depth, strength per unit of depth
 uniform vec3 uFogColor;
 uniform vec3 uLight;           // dark levels: light position
 uniform float uWobble[16];
+uniform float uDepthBias;      // objects: world units their polygons sort nearer (the game's ordering-table bias)
+uniform vec2 uDepth;           // the projection's depth terms: clip z = a * depth + b
 out vec3 vColor;
 out vec2 vUv;
 flat out uvec4 vTexture;
@@ -56,6 +56,11 @@ void main() {
   vec3 position = (uModel * vec4(aPosition, 1.0)).xyz;
   if (uEffect == 0x100 && marked) position.y += uWobble[bits(28, 4)];
   gl_Position = uMatrix * vec4(position, 1.0);
+  if (uDepthBias != 0.0) {
+    // same place on screen, depth-tested as if nearer (or farther) by the bias
+    float w = max(gl_Position.w - uDepthBias, 1.0);
+    gl_Position.z = (uDepth.x + uDepth.y / w) * gl_Position.w;
+  }
 
   vec3 color = aColor;
   if (uEffect == 0x400) {
@@ -166,6 +171,13 @@ export interface Level {
   /** Sky domes by WGEO EID; the current zone says which ones to draw. */
   skies: Map<number, Mesh>;
   zones: Zone[];
+  /** The same zones by ZDAT EID. */
+  zonesByEid: Map<number, Zone>;
+  /**
+   * The title level only: a mesh per (non-sky) world by WGEO EID, the island map's level circles animating for the nodes
+   * `reached` says. The game draws only the current zone's worlds, and the map's islands share one space.
+   */
+  worldParts?: (reached: (node: number) => boolean) => Map<number, Mesh>;
   /** The level's objects, run by the GOOL interpreter. */
   objects: LevelObjects;
   /** A title screen's tile picture by MDAT EID (the title level only). */
@@ -209,6 +221,9 @@ export class Viewer {
   private level: Level | null = null;
   private world: GpuMesh | null = null;
   private skies = new Map<number, GpuMesh>();
+  /** Level.worldParts uploaded, and the progress bits (g[73], g[75]) they were built for. */
+  private parts = new Map<number, GpuMesh>();
+  private partsKey = "";
   private models = new Map<string, GpuMesh | null>(); // by "eid:frame"
   private sprites: GpuMesh | null = null;
   private spriteView = ""; // game frame and camera angles the sprite quads were built for
@@ -216,7 +231,10 @@ export class Viewer {
   private hudFrame = -1; // game frame the HUD quads were built for
   private timer = 0;
   private pending = 0; // seconds not yet turned into game frames
-  private readonly wobble = Array.from({ length: 16 }, (_, i) => 16 * i - WOBBLE_SIZE);
+  /** The water wobble table (world_draw_wobble, 80019DE0), with the level's step and size (FUN_8002EBB4). */
+  private wobble: number[] = [];
+  private wobbleStep = 1;
+  private wobbleSize = 0x17;
   private readonly keys = new Set<string>();
   private readonly tapped = new Set<string>(); // keys pressed since the last game frame (a tap shorter than a frame still counts)
   private lastTime = 0;
@@ -247,7 +265,7 @@ export class Viewer {
     this.pictureProgram = link(PICTURE_VERTEX, PICTURE_FRAGMENT);
     for (const name of [
       "uMatrix", "uModel", "uTextured", "uGroup", "uBlended", "uPages", "uMaterials", "uTemplates", "uTimer", "uEffect", "uPlain",
-      "uMarked", "uFog", "uFogColor", "uLight", "uWobble",
+      "uMarked", "uFog", "uFogColor", "uLight", "uWobble", "uDepthBias", "uDepth",
     ]) {
       this.uniforms[name] = gl.getUniformLocation(program, name);
     }
@@ -257,7 +275,11 @@ export class Viewer {
 
   load(level: Level): void {
     const gl = this.gl;
-    for (const old of [this.world, this.sprites, this.hud, ...this.skies.values(), ...this.models.values()]) this.release(old);
+    for (const old of [this.world, this.sprites, this.hud, ...this.skies.values(), ...this.models.values(), ...this.parts.values()]) {
+      this.release(old);
+    }
+    this.parts.clear();
+    this.partsKey = "";
     this.models.clear();
     this.sprites = null;
     this.spriteView = "";
@@ -268,6 +290,8 @@ export class Viewer {
     gl.deleteTexture(this.picture?.texture ?? null);
     this.picture = null;
     this.level = level;
+    [this.wobbleStep, this.wobbleSize] = wobbleParams(level.id);
+    this.wobble = Array.from({ length: 16 }, (_, i) => ((this.wobbleSize + 1) >> 3) * i - this.wobbleSize);
     this.levelAsked = false;
     this.world = this.upload(level.world);
     this.skies = new Map([...level.skies].map(([eid, mesh]) => [eid, this.upload(mesh)]));
@@ -299,8 +323,12 @@ export class Viewer {
     return texture;
   }
 
-  /** The zone with the camera path point nearest Crash (play mode) or the free camera. */
+  /** The zone with the camera path point nearest Crash (play mode) or the free camera; the game's zone on the title screens. */
   private zone(): Zone | null {
+    if (this.title()) {
+      const zone = this.level?.zonesByEid.get(this.level.objects.vm.zoneEid());
+      if (zone) return zone;
+    }
     let best: Zone | null = null;
     let bestDistance = Infinity;
     const focus = this.focus();
@@ -374,7 +402,10 @@ export class Viewer {
       }
     }
     this.level?.atmosphere.tick();
-    this.wobble.forEach((v, i) => (this.wobble[i] = v + WOBBLE_STEP > WOBBLE_SIZE ? 1 - WOBBLE_SIZE : v + WOBBLE_STEP));
+    if (!objects?.vm.paused) {
+      const [step, size] = [this.wobbleStep, this.wobbleSize];
+      this.wobble.forEach((v, i) => (this.wobble[i] = v + step > size ? 1 - size : v + step));
+    }
   }
 
   moveTo(point: CameraPoint): void {
@@ -502,7 +533,7 @@ export class Viewer {
   /** Projection times view. `eye` is the zero vector for the sky, which stays centred on the camera. */
   private matrix(eye: number[]): Float32Array {
     const { right, up, forward } = this.axes();
-    const [near, far] = [30, 300000];
+    const [near, far] = [NEAR, FAR];
     const f = this.focal();
     const dot = (a: number[]) => a[0] * eye[0] + a[1] * eye[1] + a[2] * eye[2];
     const sx = (f * 3) / 4; // the view is always 4:3, like the PS1 screen (see render)
@@ -529,9 +560,10 @@ export class Viewer {
     return m;
   }
 
-  private draw(mesh: GpuMesh, view: Float32Array, model: Float32Array<ArrayBuffer> = IDENTITY): void {
+  private draw(mesh: GpuMesh, view: Float32Array, model: Float32Array<ArrayBuffer> = IDENTITY, bias = 0): void {
     const gl = this.gl;
     gl.bindVertexArray(mesh.vao);
+    gl.uniform1f(this.uniforms.uDepthBias, bias);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, mesh.materials);
     gl.uniformMatrix4fv(this.uniforms.uMatrix, false, view);
@@ -606,7 +638,7 @@ export class Viewer {
     gl.uniform1i(u.uMaterials, 1);
     gl.uniform1i(u.uTemplates, 2);
     gl.uniform1i(u.uTextured, Number(this.textured));
-    gl.uniform1i(u.uTimer, this.timer);
+    gl.uniform1i(u.uTimer, this.level.objects.vm.timer());
     const effect = this.effects && zone ? worldEffect(zone) : 0;
     const light = ({ color, amount }: Light) => [...color.map((c) => c / 255), amount / 4096];
     gl.uniform4fv(u.uPlain, light(this.level.atmosphere.plain));
@@ -615,6 +647,7 @@ export class Viewer {
     gl.uniform3fv(u.uFogColor, (zone?.fogColor ?? [0, 0, 0]).map((c) => c / 255));
     gl.uniform3fv(u.uLight, this.focus()); // in the game the light follows Crash or Aku Aku
     gl.uniform1fv(u.uWobble, this.wobble.map(Math.abs));
+    gl.uniform2f(u.uDepth, (FAR + NEAR) / (FAR - NEAR), (-2 * FAR * NEAR) / (FAR - NEAR));
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.uniform1i(u.uEffect, effect === 0x10 ? 0 : effect); // the plain fog renderer leaves the sky alone
@@ -625,7 +658,13 @@ export class Viewer {
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.uniform1i(u.uEffect, effect);
     const eye = this.matrix(this.position);
-    if (worldShown) this.draw(this.world, eye);
+    const parts = this.zoneParts();
+    if (worldShown && parts && zone) {
+      for (const eid of zone.worlds) {
+        const mesh = parts.get(eid);
+        if (mesh) this.draw(mesh, eye);
+      }
+    } else if (worldShown) this.draw(this.world, eye);
     if (!this.showObjects) return;
     gl.uniform1i(u.uEffect, 0); // objects have their own lighting in the game; not the world renderer's
     const objects = this.level.objects;
@@ -640,7 +679,7 @@ export class Viewer {
         mesh = built ? this.upload(built) : null;
         this.models.set(key, mesh);
       }
-      if (mesh) this.draw(mesh, eye, modelMatrix(view));
+      if (mesh) this.draw(mesh, eye, modelMatrix(view), view.orderBias * ORDER_SLOT);
     }
     const key = `${this.timer},${this.yaw},${this.pitch},${this.roll}`;
     if (key !== this.spriteView) {
@@ -659,6 +698,20 @@ export class Viewer {
     gl.disable(gl.DEPTH_TEST);
     this.draw(this.hud!, this.screenMatrix());
     gl.enable(gl.DEPTH_TEST);
+  }
+
+  /** The title level's per-world meshes, rebuilt when the map's progress bits change; null elsewhere. */
+  private zoneParts(): Map<number, GpuMesh> | null {
+    const level = this.level;
+    if (!level?.worldParts || !this.title()) return null;
+    const vm = level.objects.vm;
+    const key = `${vm.global(73)},${vm.global(75)}`;
+    if (key !== this.partsKey) {
+      for (const mesh of this.parts.values()) this.release(mesh);
+      this.parts = new Map([...level.worldParts((node) => vm.nodeReached(node))].map(([eid, mesh]) => [eid, this.upload(mesh)]));
+      this.partsKey = key;
+    }
+    return this.parts;
   }
 
   /** The title screen's tile picture, behind everything (screen_render adds it at the far end of the ordering table). */
@@ -696,6 +749,18 @@ export class Viewer {
     return this.level?.objects.vm.views().length ?? 0;
   }
 }
+
+/** Step and size of the wobble table per level (FUN_8002EBB4): the rivers swing far and fast, the map's sea gently. */
+function wobbleParams(level: number): [number, number] {
+  if ([0x0f, 0x17, 0x18].includes(level)) return [10, 0x7f];
+  if (level === 0x24 || level === 0x33) return [4, 0x7f];
+  return [1, 0x17];
+}
+
+/** The projection's near and far planes, in world units. */
+const NEAR = 30, FAR = 300000;
+/** model_render (8003460C) sorts a polygon into slot base - (sz0 + sz1 + sz2) / 32: one slot is 32/3 units of depth. */
+const ORDER_SLOT = 32 / 3;
 
 /** Which world renderer the game would use; same order of checks as game_loop (80012410). */
 function worldEffect({ flags }: Zone): number {

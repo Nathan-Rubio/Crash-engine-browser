@@ -9,7 +9,10 @@ import type { World } from "./wgeo.ts";
 export interface Sprite {
   position: number[];
   tpag: number;
-  /** [RGB + flags, texture info, x0, y0, x1, y1] per quad, in world units around the position. */
+  /**
+   * [RGB + flags, texture info, x0, y0, x1, y1] per quad, in world units around the position, optionally followed by the
+   * vertex colours of the (x0, y0), (x1, y0), (x0, y1) and (x1, y1) corners as 12 bytes (128 = the texture as it is).
+   */
   quads: number[][];
 }
 
@@ -54,8 +57,9 @@ export function objectSprites(vm: Gool, views: ObjectView[]): Sprite[] {
       const quads: number[][] = [];
       for (let p = 0; p < pieces && p < 64; p++) {
         const at = v.record + 12 + 16 * (frame * pieces + p);
+        // piece rectangle [x0, y0, x1, y1], y up; sprite_draw_piece's first corner is (x0, y1), its third (x0, y0)
         const r = [8, 10, 12, 14].map((o) => ram.s16(at + o) << shift);
-        quads.push([ram.r32(at), ram.r32(at + 4), r[0], -r[1], r[2], -r[3]]);
+        quads.push([ram.r32(at), ram.r32(at + 4), r[0], r[3], r[2], r[1]]);
       }
       out.push({ position: v.position, tpag: v.eid, quads });
     }
@@ -88,7 +92,9 @@ export function screenSprites(vm: Gool, views: ObjectView[]): Sprite[] {
     out.push({
       position: [v.position[0], v.position[1], 0],
       tpag,
-      quads: quads.map(([m, info, x0, y0, x1, y1]) => [m, info, x0 * fx, y0 * fy * SCREEN_Y, x1 * fx, y1 * fy * SCREEN_Y]),
+      quads: quads.map(([m, info, x0, y0, x1, y1, ...colors]) => [
+        m, info, x0 * fx, y0 * fy * SCREEN_Y, x1 * fx, y1 * fy * SCREEN_Y, ...colors,
+      ]),
     });
   }
   return out;
@@ -99,10 +105,12 @@ export function screenSprites(vm: Gool, views: ObjectView[]): Sprite[] {
  * printf string, formatted with the object's stack values. Font record: [u8 3, u8 0, u16 glyphs, TPAG], then 12 bytes
  * per character from the space: [RGB + flags (0 = nothing drawn), texture info, s16 advance, s16 baseline offset];
  * the space's offset is also the line height. Markup: ~n newline, ~pN plural (skips the next character when value N
- * is 1), ~sxNNN~ / ~syNNN~ size of the next glyph, ~c0 / ~c1 colour.
+ * is 1), ~sxNNN~ / ~syNNN~ size of the next glyph, ~c0 / ~c1 colour. Glyph corners (FUN_80018DBC) take the glyph's RGB,
+ * times the object's corner colours (>> 8) after ~c1, which is also how a string starts; ~c0 leaves the glyph's own.
  */
 function textQuads(ram: Ram, v: ObjectView, shift: number): number[][] {
-  const { font, args } = v.text!;
+  const { font, args, colors } = v.text!;
+  let tinted = true;
   let p = v.record + 12;
   for (let n = 0, frame = Math.min(v.frame, Math.max(0, ram.u16(v.record + 2) - 1)); n < frame; ) if (!ram.u8at(p++)) n++;
   let format = "";
@@ -134,7 +142,8 @@ function textQuads(ram: Ram, v: ObjectView, shift: number): number[][] {
           else sy = n;
           i = j + 1;
         } else if (k === 0x63) {
-          i += 3; // colour: ~c1 tints with the object's colours, ~c0 leaves the glyph's own; both drawn plainly here
+          tinted = at(i + 2) === 0x31;
+          i += 3;
         } else {
           i += 2;
           c = at(i);
@@ -154,7 +163,11 @@ function textQuads(ram: Ram, v: ObjectView, shift: number): number[][] {
       const x1 = x + up(sx);
       const bottom = y + up(ram.s16(g + 10));
       right = Math.max(right, x1);
-      if (out && c >= 32 && ram.r32(g)) out.push([ram.r32(g), ram.r32(g + 4), x, bottom, x1, bottom - up(sy)]);
+      const rgb = ram.r32(g);
+      if (out && c >= 32 && rgb) {
+        const corners = colors.map((k, n) => ((rgb >>> (8 * (n % 3))) & 255) * (tinted ? k : 256) >> 8);
+        out.push([rgb, ram.r32(g + 4), x, bottom, x1, bottom - up(sy), ...corners.map((b) => b & 255)]);
+      }
       x += up(ram.s16(g + 8));
       i++;
     }
@@ -197,11 +210,13 @@ export function spriteWorlds(sprites: Sprite[], right: number[], up: number[]): 
     const positions: number[] = [];
     const materials: number[] = [];
     const polys: World["polys"] = [];
-    s.quads.forEach(([material, info, x0, y0, x1, y1], q) => {
+    const colors: number[] = [];
+    s.quads.forEach(([material, info, x0, y0, x1, y1, ...rgb], q) => {
       const first = positions.length / 3;
       for (const [x, y] of [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]) {
         for (let a = 0; a < 3; a++) positions.push(Math.round(right[a] * x + up[a] * y));
       }
+      colors.push(...(rgb.length === 12 ? rgb : new Array(12).fill(128)));
       materials.push(material | 0x80000000, info);
       const base = { material: 2 * q, page: 0, phase: 0, frameMask: 0, speed: 0 };
       polys.push({ ...base, verts: [first, first + 1, first + 2], corners: [0, 1, 2] });
@@ -212,7 +227,7 @@ export function spriteWorlds(sprites: Sprite[], right: number[], up: number[]): 
       origin: s.position.map(Math.round) as [number, number, number],
       sky: false,
       positions: Int16Array.from(positions),
-      colors: new Uint8Array(count * 3).fill(128),
+      colors: Uint8Array.from(colors),
       marked: new Uint8Array(count),
       polys,
       texturePages: [s.tpag],
