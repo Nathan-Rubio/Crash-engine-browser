@@ -2,11 +2,10 @@
 import { NULL_EID, view, type Entry } from "./nsf.ts";
 import type { World, WorldPoly } from "./wgeo.ts";
 
-const LIGHT = [0.4, 0.8, -0.45].map((v, _, a) => v / Math.hypot(...a));
-
 /**
- * One animation frame as a World placed at `origin`, ready for buildMesh. Lighting is a plain directional light for
- * now (the game uses the zone's light matrices). Returns null if the frame's TGEO is not in this level.
+ * One animation frame as a World placed at `origin`, ready for buildMesh. SVTX polygons without the 0x8000 flag are
+ * lit: their vertices keep the material colour and carry the frame's normals, and the viewer applies the object's
+ * lights (model_render 8003460C, NCCT). Returns null if the frame's TGEO is not in this level.
  */
 export function modelWorld(entries: Map<number, Entry>, frame: Uint8Array, cvtx: boolean, origin: number[]): World | null {
   const f = view(frame);
@@ -42,6 +41,7 @@ export function modelWorld(entries: Map<number, Entry>, frame: Uint8Array, cvtx:
   const pv = view(tgeo.items[1]);
   const positions: number[] = [];
   const colors: number[] = [];
+  const normals: number[] = [];
   const polys: WorldPoly[] = [];
   for (let p = 0; p < polyCount && p * 8 + 8 <= tgeo.items[1].length; p++) {
     const corners = [0, 2, 4].map((k) => pv.getUint16(p * 8 + k, true) / 6);
@@ -53,14 +53,10 @@ export function modelWorld(entries: Map<number, Entry>, frame: Uint8Array, cvtx:
       const o = 0x38 + c * 6;
       for (let a = 0; a < 3; a++) positions.push(Math.round((frame[o + a] + offset[a] - 128) * 4 * scale[a]));
       let color = material.rgb;
-      if (cvtx) {
-        color = material.rgb.map((v, a) => Math.min(255, (frame[o + 3 + a] * v) / 128));
-      } else if (!(m & 0x8000)) {
-        const n = [3, 4, 5].map((k) => f.getInt8(o + k));
-        const shade = Math.max(0, (n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]) / (Math.hypot(...n) || 1));
-        color = material.rgb.map((v) => Math.min(255, v * (0.55 + 0.6 * shade)));
-      }
+      if (cvtx) color = material.rgb.map((v, a) => Math.min(255, (frame[o + 3 + a] * v) / 128));
       colors.push(...color);
+      const lit = !cvtx && !(m & 0x8000);
+      normals.push(...(lit ? [f.getInt8(o + 3), f.getInt8(o + 4), f.getInt8(o + 5), 1] : [0, 0, 0, 0]));
     }
     polys.push({ verts: [first, first + 1, first + 2], material: material.index, page: material.slot, phase: 0, frameMask: 0, speed: 0 });
   }
@@ -70,6 +66,7 @@ export function modelWorld(entries: Map<number, Entry>, frame: Uint8Array, cvtx:
     positions: Int16Array.from(positions),
     colors: Uint8Array.from(colors),
     marked: new Uint8Array(positions.length / 3),
+    normals: Int8Array.from(normals),
     polys,
     texturePages: pages.length ? pages.slice(0, 8) : [NULL_EID],
     materials: Uint32Array.from(materials),

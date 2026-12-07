@@ -2,8 +2,8 @@
 // animated materials only need the game timer.
 import type { World } from "./wgeo.ts";
 
-/** Bytes per vertex: f32 x3 position, u8 x4 colour, u32 material index, u32 bits (see below). */
-export const STRIDE = 24;
+/** Bytes per vertex: f32 x3 position, u8 x4 colour, u32 material index, u32 bits (see below), s8 x4 normal + lit. */
+export const STRIDE = 28;
 
 export interface Mesh {
   data: ArrayBuffer;
@@ -54,6 +54,7 @@ export function buildMesh(worlds: World[], layers: Map<number, number>, withText
           out.setUint8(o + 12 + a, world.colors[3 * k + a]);
         });
         out.setUint32(o + 16, first + p.material + 1, true);
+        if (world.normals) for (let a = 0; a < 4; a++) out.setInt8(o + 24 + a, world.normals[4 * k + a]);
         const bits =
           (wantsTexture && layer !== undefined ? layer + 1 : 0) | // 0-7: texture page + 1, 0 = untextured
           (((w0 >>> 24) & 15) << 8) | // 8-11: palette x / 16

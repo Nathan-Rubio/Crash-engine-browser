@@ -79,6 +79,16 @@ export interface ObjectView {
   screen: boolean;
   /** Centred text (mode 0x400). */
   centred: boolean;
+  /**
+   * Model lights (+0x30, 24 s16, as model_render takes them): three light directions in world space (rows, 4096 = 1),
+   * the ambient colour, the three lights' RGB colours, then the ambient's scale (ambient = colour * scale >> 8).
+   * Objects in mode 0x100000 take their zone's block each frame (+0x318, or +0x348 for Crash).
+   */
+  light: number[];
+  /** Crash, whose lights the zone's distance effects (Gool.lightEffect) leave alone. */
+  player: boolean;
+  /** Mode 0x400: also left alone by the distance effects. */
+  ownLight: boolean;
   /** +0x138: added to the ordering-table slot of each of a model's polygons (model_render's base, FUN_80018964). */
   orderBias: number;
   /**
@@ -489,6 +499,9 @@ export class Gool {
             screen: (mode & 0x200) !== 0,
             centred: (mode & 0x400) !== 0,
             orderBias: ram.r32(o + 0x138) | 0,
+            light: this.objectLight(o, mode),
+            player: o === this.player,
+            ownLight: (mode & 0x400) !== 0,
             text,
           });
         }
@@ -976,6 +989,27 @@ export class Gool {
   }
 
   // -------------------------------------------------------------------------------------- object life cycle
+
+  /** An object's model lights (see ObjectView.light): its own, or its zone's in mode 0x100000 (gool_object_render). */
+  private objectLight(obj: number, mode: number): number[] {
+    let at = obj + LIGHT;
+    if (mode & 0x100000) {
+      const zone = this.ram.r32(obj + ZONE) || this.currentZone;
+      at = this.ram.r32(zone + ITEM0) + (obj === this.player ? 0x348 : 0x318);
+    }
+    return Array.from({ length: 24 }, (_, i) => this.ram.s16(at + 2 * i));
+  }
+
+  /**
+   * The current zone's distance effect on object lights (header +0x2E4, FUN_800180CC): 2 = brighten with depth past
+   * the fog start, 3 = darken, 4 = lit from Crash or Aku Aku (the dark levels), 0 = none; with its lighting block.
+   */
+  lightEffect(): { mode: number; base: number[] } {
+    const zone = this.camera.zone || this.currentZone;
+    if (!zone) return { mode: 0, base: [] };
+    const h = this.ram.r32(zone + ITEM0);
+    return { mode: this.ram.r32(h + 0x2e4) | 0, base: Array.from({ length: 24 }, (_, i) => this.ram.u16(h + 0x318 + 2 * i)) };
+  }
 
   /** The zone's lighting block for objects (+0x318) or for Crash (+0x348). */
   private copyLight(obj: number, zone: number, crash = false): void {

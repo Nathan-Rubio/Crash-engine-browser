@@ -15,6 +15,11 @@ export interface World {
   texturePages: number[];
   /** Pairs: [RGB + flags, texture info]. */
   materials: Uint32Array;
+  /**
+   * Object models: x, y, z normal (signed, length about 127) and 1 if lit, per vertex. Lit vertices take the object's
+   * lights (NCCT) on top of their colour, which is then the material's; absent or 0 = colour as it is.
+   */
+  normals?: Int8Array;
   /** Item 3 (the island map's worlds): polygons that animate only once a map node is reached (the level circles). */
   nodeGroups?: { node: number; polys: number[] }[];
 }

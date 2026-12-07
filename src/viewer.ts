@@ -3,7 +3,7 @@ import type { Atmosphere, Light } from "./atmosphere.ts";
 import { STRIDE, type Mesh } from "./mesh.ts";
 import { modelMatrix } from "./objects.ts";
 import type { Picture } from "./screens.ts";
-import { PAD, type Gool, type ObjectView } from "./vm.ts";
+import { PAD, rotation, type Gool, type ObjectView } from "./vm.ts";
 import type { CameraPoint, Zone } from "./zones.ts";
 
 const FRAME = 1 / 30; // the game runs its logic 30 times per second
@@ -31,6 +31,7 @@ layout(location = 0) in vec3 aPosition;
 layout(location = 1) in vec3 aColor;
 layout(location = 2) in uint aMaterial;
 layout(location = 3) in uint aBits; // packed in mesh.ts
+layout(location = 4) in ivec4 aNormal; // object models: normal (length about 127), w = 1 if lit
 uniform mat4 uMatrix;
 uniform mat4 uModel;           // object placement; identity for the world
 uniform usampler2D uMaterials; // material words, 1024 per row
@@ -45,6 +46,11 @@ uniform vec3 uLight;           // dark levels: light position
 uniform float uWobble[16];
 uniform float uDepthBias;      // objects: world units their polygons sort nearer (the game's ordering-table bias)
 uniform vec2 uDepth;           // the projection's depth terms: clip z = a * depth + b
+uniform bool uLit;             // object models: apply the object's lights (NCCT), GTE units (4096 = 1)
+uniform mat3 uNormal;          // the object's rotation (and mirroring), for its normals
+uniform mat3 uLightDirs;       // (uLightDirs * n)[k] = light k's direction . n
+uniform mat3 uLightColors;     // column k = light k's colour
+uniform vec3 uAmbient;
 out vec3 vColor;
 out vec2 vUv;
 flat out uvec4 vTexture;
@@ -63,6 +69,13 @@ void main() {
   }
 
   vec3 color = aColor;
+  if (uLit && aNormal.w != 0) {
+    // model_render's NCCT: light intensities, then ambient + colour matrix, then times the material colour
+    vec3 n = uNormal * vec3(aNormal.xyz) * 256.0;
+    vec3 intensity = clamp(uLightDirs * n / 4096.0, 0.0, 32767.0);
+    vec3 light = clamp(uAmbient + uLightColors * intensity / 4096.0, 0.0, 32767.0);
+    color = min(color * light / 4096.0, 1.0);
+  }
   if (uEffect == 0x400) {
     vec3 d = abs(position - uLight);
     float distance = d.x + d.y + d.z;
@@ -265,7 +278,8 @@ export class Viewer {
     this.pictureProgram = link(PICTURE_VERTEX, PICTURE_FRAGMENT);
     for (const name of [
       "uMatrix", "uModel", "uTextured", "uGroup", "uBlended", "uPages", "uMaterials", "uTemplates", "uTimer", "uEffect", "uPlain",
-      "uMarked", "uFog", "uFogColor", "uLight", "uWobble", "uDepthBias", "uDepth",
+      "uMarked", "uFog", "uFogColor", "uLight", "uWobble", "uDepthBias", "uDepth", "uLit", "uNormal", "uLightDirs",
+      "uLightColors", "uAmbient",
     ]) {
       this.uniforms[name] = gl.getUniformLocation(program, name);
     }
@@ -422,11 +436,12 @@ export class Viewer {
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, mesh.data, gl.STATIC_DRAW);
-    for (let i = 0; i < 4; i++) gl.enableVertexAttribArray(i);
+    for (let i = 0; i < 5; i++) gl.enableVertexAttribArray(i);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, STRIDE, 0);
     gl.vertexAttribPointer(1, 3, gl.UNSIGNED_BYTE, true, STRIDE, 12);
     gl.vertexAttribIPointer(2, 1, gl.UNSIGNED_INT, STRIDE, 16);
     gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_INT, STRIDE, 20);
+    gl.vertexAttribIPointer(4, 4, gl.BYTE, STRIDE, 24);
     gl.bindVertexArray(null);
     const rows = Math.max(1, Math.ceil(mesh.materials.length / 1024));
     const words = new Uint32Array(rows * 1024);
@@ -679,8 +694,12 @@ export class Viewer {
         mesh = built ? this.upload(built) : null;
         this.models.set(key, mesh);
       }
-      if (mesh) this.draw(mesh, eye, modelMatrix(view), view.orderBias * ORDER_SLOT);
+      const light = mesh && this.objectLight(view, zone);
+      if (!mesh || !light) continue;
+      this.setLight(light, view);
+      this.draw(mesh, eye, modelMatrix(view), view.orderBias * ORDER_SLOT);
     }
+    gl.uniform1i(u.uLit, 0);
     const key = `${this.timer},${this.yaw},${this.pitch},${this.roll}`;
     if (key !== this.spriteView) {
       const { right, up } = this.axes();
@@ -698,6 +717,65 @@ export class Viewer {
     gl.disable(gl.DEPTH_TEST);
     this.draw(this.hud!, this.screenMatrix());
     gl.enable(gl.DEPTH_TEST);
+  }
+
+  /**
+   * An object's lights for this frame: its own block, changed by the zone's distance effect as FUN_800180CC does for
+   * everything but Crash and mode-0x400 objects. Null when the game would not draw it (too deep in the effect).
+   */
+  private objectLight(view: ObjectView, zone: Zone | null): number[] | null {
+    const vm = this.level!.objects.vm;
+    const light = [...view.light];
+    if (view.player || view.ownLight || !zone) return light;
+    const { mode, base } = vm.lightEffect();
+    const s16 = (v: number) => (v << 16) >> 16;
+    const { forward } = this.axes();
+    const depth = forward.reduce((n, f, a) => n + f * (view.position[a] - this.position[a]), 0);
+    const past = Math.trunc(depth - fogStart(zone, this.level!.id));
+    if (mode === 3) {
+      // darker with depth; the block is read unsigned, so negative entries grow instead
+      const d = past < 1 ? 0 : past >> 2;
+      if (d > 28000) return null;
+      return base.map((v) => s16(Math.max(0, v - d)));
+    }
+    if (mode === 2) {
+      const d = past < 1 ? 0 : past * 8;
+      if (d > 0x7fff) return null;
+      return base.map((v, i) => s16(Math.min(i < 12 ? 0x7fff : 0x1000, v + d)));
+    }
+    if (mode === 4) {
+      // the three lights point from the object (800 units below its position) to Crash, weaker with distance
+      const source = this.focus();
+      const delta = [0, 1, 2].map((a) => source[a] - view.position[a] + (a === 1 ? 800 : 0));
+      const distance = Math.max(1, Math.trunc(Math.hypot(...delta)));
+      const reach = 6000 - distance;
+      const v = delta.map((d) => (reach < 0 ? 0 : Math.max(-6000, Math.min(6000, Math.trunc(((d / distance) * 256 * reach) / DARK_DIVISOR)))));
+      for (let k = 0; k < 3; k++) light.splice(3 * k, 3, ...v);
+      light.splice(9, 3, ...new Array(3).fill(Math.trunc(Math.hypot(...v)) >> 5));
+    }
+    return light;
+  }
+
+  /** Loads an object's lights (24 s16, ObjectView.light) and rotation into the lighting uniforms. */
+  private setLight(light: number[], view: ObjectView): void {
+    const gl = this.gl;
+    const u = this.uniforms;
+    const r = rotation(view.rotation, (a) => Math.sin((a / 4096) * 2 * Math.PI), (a) => Math.cos((a / 4096) * 2 * Math.PI));
+    const normal = new Float32Array(9);
+    const dirs = new Float32Array(9);
+    const colors = new Float32Array(9);
+    for (let row = 0; row < 3; row++) {
+      for (let col = 0; col < 3; col++) {
+        normal[col * 3 + row] = r[row][col] * Math.sign(view.scale[col] || 1);
+        dirs[col * 3 + row] = light[3 * row + col]; // row k = light k's direction
+        colors[col * 3 + row] = light[12 + 3 * col + row]; // column k = light k's colour
+      }
+    }
+    gl.uniform1i(u.uLit, 1);
+    gl.uniformMatrix3fv(u.uNormal, false, normal);
+    gl.uniformMatrix3fv(u.uLightDirs, false, dirs);
+    gl.uniformMatrix3fv(u.uLightColors, false, colors);
+    gl.uniform3fv(u.uAmbient, [0, 1, 2].map((j) => (light[9 + j] * light[21 + j]) >> 8));
   }
 
   /** The title level's per-world meshes, rebuilt when the map's progress bits change; null elsewhere. */
@@ -761,6 +839,7 @@ function wobbleParams(level: number): [number, number] {
 const NEAR = 30, FAR = 300000;
 /** model_render (8003460C) sorts a polygon into slot base - (sz0 + sz1 + sz2) / 32: one slot is 32/3 units of depth. */
 const ORDER_SLOT = 32 / 3;
+const DARK_DIVISOR = 2000; // the dark levels' light divisor (DAT_80056470) in its resting state
 
 /** Which world renderer the game would use; same order of checks as game_loop (80012410). */
 function worldEffect({ flags }: Zone): number {
