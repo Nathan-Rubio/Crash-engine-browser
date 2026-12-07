@@ -114,6 +114,10 @@ export class Sound {
     this.post({ t: "master", volume: 127 });
     this.reset();
     this.first = firstEffectVoice(level);
+    // FUN_8002FDE0: reverb in a few levels only (libspu mode 5 hall, 3 studio medium), depth 0x2000. The music's
+    // instruments never ask for it (no tone has mode bit 4), so only the sound effects (flag 0x400) feed it.
+    const preset = [5, 0x1c, 0x1d, 0x34].includes(level) ? "hall" : level === 0x25 ? "studioMedium" : null;
+    this.post({ t: "reverb", preset, depth: 0x2000 });
     for (const e of nsf.entries.values()) {
       if (e.type === 12 && e.items[0]) this.post({ t: "sample", eid: e.eid >>> 0, data: e.items[0] });
     }
@@ -187,7 +191,8 @@ export class Sound {
   private keyOn(v: number, s: Slot): void {
     s.tag = ++this.tags;
     s.ended = false;
-    this.post({ t: "keyOn", voice: v, eid: s.eid, pitch: s.pitch, left: s.left, right: s.right, tag: s.tag });
+    const reverb = (s.flags & 0x400) !== 0;
+    this.post({ t: "keyOn", voice: v, eid: s.eid, pitch: s.pitch, left: s.left, right: s.right, reverb, tag: s.tag });
   }
 
   /** FUN_80030328: a voice not playing, or the quietest of the lowest priority (if no higher than the new sound's). */

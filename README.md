@@ -70,7 +70,7 @@ decompile cleanly.
 | `src/texture.ts` | texture pages: raw preview |
 | `src/levels.ts` | level ID to name table |
 | `src/main.ts` | the page: folder picker, level list, level summary, Scripts tab |
-| `src/audio/spu.ts` | software SPU: VAG ADPCM voices, ADSR envelopes, 44100 Hz mix (no reverb) |
+| `src/audio/spu.ts` | software SPU: VAG ADPCM voices, ADSR envelopes, Gaussian interpolation, reverb, 44100 Hz mix |
 | `src/audio/music.ts` | level music: VAB instruments, SEP sequences, a libsnd-style sequencer |
 | `src/audio/sound.ts` | the game's sound code: GOOL 0x8C / 0x8D sound effect voices, pan, fades, music per zone |
 | `src/audio/host.ts`, `worklet.ts`, `output.ts` | the SPU and sequencer in an AudioWorklet, started by the first click or key |
@@ -85,4 +85,4 @@ decompile cleanly.
 ## Next
 
 The focus camera (death close-ups, boss intros), demo playback (the title plays recorded demos when left alone; in the
-engine Crash just stands in them), memory card saves and passwords, SPU reverb, SLST draw order.
+engine Crash just stands in them), memory card saves and passwords, SLST draw order.

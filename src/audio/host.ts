@@ -2,7 +2,7 @@
 // browser (worklet.ts) and directly in the tests.
 
 import { parseSep, parseVab, Sequencer } from "./music.ts";
-import { Spu, SPU_RATE, VOICES } from "./spu.ts";
+import { REVERB_PRESETS, Spu, SPU_RATE, VOICES } from "./spu.ts";
 
 /** Messages from the game to the audio side. */
 export type AudioMessage =
@@ -18,7 +18,9 @@ export type AudioMessage =
   /** The SPU's main volume (SsSetMVol), 0 - 127: the music and the sound effects. */
   | { t: "master"; volume: number }
   /** Starts a sound effect; `tag` comes back in an "ended" message when it stops by itself (or is released). */
-  | { t: "keyOn"; voice: number; eid: number; pitch: number; left: number; right: number; tag: number }
+  | { t: "keyOn"; voice: number; eid: number; pitch: number; left: number; right: number; reverb: boolean; tag: number }
+  /** The reverb: a preset of REVERB_PRESETS and its depth, or off. */
+  | { t: "reverb"; preset: string | null; depth: number }
   | { t: "set"; voice: number; left?: number; right?: number; pitch?: number }
   | { t: "keyOff"; voice: number };
 
@@ -88,9 +90,14 @@ export class AudioHost {
           break;
         }
         this.tags[m.voice] = m.tag;
-        spu.keyOn(m.voice, { data, start: 0, pitch: m.pitch, left: m.left, right: m.right, adsr1: SFX_ADSR1, adsr2: SFX_ADSR2 });
+        spu.keyOn(m.voice, {
+          data, start: 0, pitch: m.pitch, left: m.left, right: m.right, adsr1: SFX_ADSR1, adsr2: SFX_ADSR2, reverb: m.reverb,
+        });
         break;
       }
+      case "reverb":
+        spu.setReverb(m.preset ? (REVERB_PRESETS[m.preset] ?? null) : null, m.depth, m.depth);
+        break;
       case "set":
         spu.set(m.voice, m);
         break;
