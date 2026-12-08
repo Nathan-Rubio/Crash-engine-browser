@@ -64,6 +64,8 @@ export interface ScreenView {
   up: number[];
   forward: number[];
   focal: number;
+  /** Where it looks from (world units), when not the `camera` given to tick (the object view, see objectCamera). */
+  eye?: number[];
 }
 
 /** What the renderer needs from one live object. */
@@ -538,8 +540,10 @@ export class Gool {
     if (this.nextLevel !== -1) return;
     // Start toggles the pause (not on the title, 2D and special levels, unless g[74] allows it)
     if (this.padPressed & PAD.START && this.crashAlive) this.togglePause();
-    // g[15], the camera's yaw: the viewer's, or in the title level the game camera's (the island map turns with it)
-    this.cameraYaw = this.screens ? this.camera.rotation[1] & 0xfff : Math.round((yaw / Math.PI) * 2048) & 0xfff;
+    // g[15], the camera's yaw: the viewer's, or in the title level the game camera's (the island map turns with it);
+    // 0 under zone flag 0x1000, whose objects are seen without yaw (objectCamera)
+    if (this.specialView()) this.cameraYaw = 0;
+    else this.cameraYaw = this.screens ? this.camera.rotation[1] & 0xfff : Math.round((yaw / Math.PI) * 2048) & 0xfff;
     ram.w32(this.globals + 4 * 15, this.cameraYaw);
     for (let a = 0; a < 3; a++) ram.w32(this.globals + 4 * (37 + a), Math.round(camera[a] * 256));
     if (!this.crashAlive) {
@@ -842,7 +846,8 @@ export class Gool {
   /** A world point (x.8) in the camera's space (x.8): x right, y up, z forward (FUN_800248A0, for the sound's pan). */
   viewPoint(p: number[]): number[] {
     const v = this.view ?? this.defaultView();
-    const rel = p.map((x, i) => x / 256 - this.eye[i]);
+    const eye = v.eye ?? this.eye;
+    const rel = p.map((x, i) => x / 256 - eye[i]);
     const dot = (a: number[]) => a[0] * rel[0] + a[1] * rel[1] + a[2] * rel[2];
     return [v.right, v.up, v.forward].map((a) => Math.round(dot(a) * 256));
   }
@@ -903,6 +908,26 @@ export class Gool {
   gameCamera(): { position: number[]; rotation: number[] } | null {
     if ((!this.crashAlive && !this.screens) || !this.camera.path) return null;
     return { position: this.camera.position.map((v) => v / 256), rotation: [...this.camera.rotation] };
+  }
+
+  /**
+   * The separate view the objects are drawn with in zones with flag 0x1000 (Cortex's airship, level 0x1F): the world
+   * (the burning castle) turns with the game camera around its ring of paths, while Crash, Cortex and the deck are seen
+   * from a fixed place. camera_setup_matrices (80017A14) then gives the object matrix (0x80057824) a 0x7D tilt and no
+   * yaw, and its position (0x80057888) bobs from y 0xDC1E0 with the game timer; x and z keep their values from
+   * FUN_80017790 (0 and 0x5DC000, as no other zone of the level copies the game camera in). Null elsewhere.
+   */
+  objectCamera(): { position: number[]; rotation: number[] } | null {
+    if (!this.gameCamera() || !this.specialView()) return null;
+    const t = this.gameTimer % 128; // the C remainder, negative for a negative timer
+    const y = 0xdc1e0 + Math.abs((t - 64) * 800);
+    return { position: [0, y / 256, 0x5dc000 / 256], rotation: [-0x7d, 0, 0] };
+  }
+
+  /** Zone flag 0x1000 in the current zone: objects get their own fixed view (objectCamera) and g[15] is 0. */
+  private specialView(): boolean {
+    const zone = this.camera.zone || this.currentZone;
+    return !!zone && this.zoneReady && !!(this.ram.r32(this.ram.r32(zone + ITEM0) + 0x2fc) & 0x1000);
   }
 
   /**
@@ -1994,7 +2019,8 @@ export class Gool {
    */
   private screenPoint(p: number[]): number[] {
     const v = this.view ?? this.defaultView();
-    const rel = p.map((x, i) => x / 256 - this.eye[i]);
+    const eye = v.eye ?? this.eye;
+    const rel = p.map((x, i) => x / 256 - eye[i]);
     const dot = (a: number[]) => a[0] * rel[0] + a[1] * rel[1] + a[2] * rel[2];
     const z = Math.max(1, dot(v.forward));
     return [

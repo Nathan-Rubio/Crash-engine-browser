@@ -165,6 +165,14 @@ void main() {
   color = vec4(min(rgb, 1.0), 1.0);
 }`;
 
+/** A place to look from: position (world units) and angles (radians), as the viewer keeps its own. */
+interface Eye {
+  position: number[];
+  pitch: number;
+  yaw: number;
+  roll: number;
+}
+
 interface GpuMesh {
   vao: WebGLVertexArrayObject;
   buffer: WebGLBuffer;
@@ -403,7 +411,9 @@ export class Viewer {
     this.timer++;
     const objects = this.level?.objects;
     if (objects) {
-      objects.vm.tick(this.position, this.yaw, this.buttons(), { ...this.axes(), focal: this.screenFocal() });
+      const seen = this.objectEye();
+      const view = { ...this.axes(seen), focal: this.screenFocal(), eye: seen === this ? undefined : [...seen.position] };
+      objects.vm.tick(this.position, this.yaw, this.buttons(), view);
       // the game's fade to and from black (deaths, respawns); the bars around the 4:3 view are black anyway
       if (objects.vm.nextLevel !== -1 && !this.levelAsked) {
         this.levelAsked = true;
@@ -481,15 +491,27 @@ export class Viewer {
     }, { passive: false });
   }
 
-  /** Camera axes from yaw, pitch and roll, as camera_setup_matrices (80017A14) builds them. */
-  private axes() {
-    const [sy, cy, sp, cp] = [Math.sin(this.yaw), Math.cos(this.yaw), Math.sin(this.pitch), Math.cos(this.pitch)];
+  /** Camera axes from yaw, pitch and roll (the view's, or a given camera's), as camera_setup_matrices (80017A14) builds them. */
+  private axes(at: Eye = this) {
+    const { yaw, pitch, roll } = at;
+    const [sy, cy, sp, cp] = [Math.sin(yaw), Math.cos(yaw), Math.sin(pitch), Math.cos(pitch)];
     const right0 = [cy, 0, -sy];
     const up0 = [sy * sp, cp, cy * sp];
     const forward = [-cp * sy, sp, -cp * cy];
-    if (!this.roll) return { right: right0, up: up0, forward };
-    const [sz, cz] = [Math.sin(this.roll), Math.cos(this.roll)];
+    if (!roll) return { right: right0, up: up0, forward };
+    const [sz, cz] = [Math.sin(roll), Math.cos(roll)];
     return { right: right0.map((v, i) => cz * v + sz * up0[i]), up: up0.map((v, i) => cz * v - sz * right0[i]), forward };
+  }
+
+  /**
+   * Where the objects are seen from: the view itself, or with the game camera in a zone with flag 0x1000 (Cortex's
+   * airship) the game's separate fixed object view (Gool.objectCamera), while the world turns with the game camera.
+   */
+  private objectEye(): Eye {
+    const fixed = this.gameView() ? this.level?.objects.vm.objectCamera() : null;
+    if (!fixed) return this;
+    const [pitch, yaw, roll] = fixed.rotation.map((a) => (a / 2048) * Math.PI);
+    return { position: fixed.position, pitch, yaw, roll };
   }
 
   /** True while the game's camera drives the view. */
@@ -545,9 +567,9 @@ export class Viewer {
     this.position[1] += key("KeyE", "KeyQ") * step;
   }
 
-  /** Projection times view. `eye` is the zero vector for the sky, which stays centred on the camera. */
-  private matrix(eye: number[]): Float32Array {
-    const { right, up, forward } = this.axes();
+  /** Projection times view (the view's, or `at`'s). `eye` is the zero vector for the sky, which stays centred on the camera. */
+  private matrix(eye: number[], at: Eye = this): Float32Array {
+    const { right, up, forward } = this.axes(at);
     const [near, far] = [NEAR, FAR];
     const f = this.focal();
     const dot = (a: number[]) => a[0] * eye[0] + a[1] * eye[1] + a[2] * eye[2];
@@ -682,6 +704,8 @@ export class Viewer {
     } else if (worldShown) this.draw(this.world, eye);
     if (!this.showObjects) return;
     gl.uniform1i(u.uEffect, 0); // objects have their own lighting in the game; not the world renderer's
+    const seen = this.objectEye();
+    const objectMatrix = seen === this ? eye : this.matrix(seen.position, seen);
     const objects = this.level.objects;
     const all = objects.vm.views();
     const views = all.filter((v) => !v.screen);
@@ -694,20 +718,20 @@ export class Viewer {
         mesh = built ? this.upload(built) : null;
         this.models.set(key, mesh);
       }
-      const light = mesh && this.objectLight(view, zone);
+      const light = mesh && this.objectLight(view, zone, seen);
       if (!mesh || !light) continue;
       this.setLight(light, view);
-      this.draw(mesh, eye, modelMatrix(view), view.orderBias * ORDER_SLOT);
+      this.draw(mesh, objectMatrix, modelMatrix(view), view.orderBias * ORDER_SLOT);
     }
     gl.uniform1i(u.uLit, 0);
-    const key = `${this.timer},${this.yaw},${this.pitch},${this.roll}`;
+    const key = `${this.timer},${seen.yaw},${seen.pitch},${seen.roll}`;
     if (key !== this.spriteView) {
-      const { right, up } = this.axes();
+      const { right, up } = this.axes(seen);
       this.release(this.sprites);
       this.sprites = this.upload(objects.sprites(views.filter((v) => v.kind === 2 || v.kind === 5), right, up));
       this.spriteView = key;
     }
-    if (this.sprites) this.draw(this.sprites, eye);
+    if (this.sprites) this.draw(this.sprites, objectMatrix);
     // the HUD, over everything
     if (this.hudFrame !== this.timer) {
       this.release(this.hud);
@@ -723,14 +747,14 @@ export class Viewer {
    * An object's lights for this frame: its own block, changed by the zone's distance effect as FUN_800180CC does for
    * everything but Crash and mode-0x400 objects. Null when the game would not draw it (too deep in the effect).
    */
-  private objectLight(view: ObjectView, zone: Zone | null): number[] | null {
+  private objectLight(view: ObjectView, zone: Zone | null, seen: Eye): number[] | null {
     const vm = this.level!.objects.vm;
     const light = [...view.light];
     if (view.player || view.ownLight || !zone) return light;
     const { mode, base } = vm.lightEffect();
     const s16 = (v: number) => (v << 16) >> 16;
-    const { forward } = this.axes();
-    const depth = forward.reduce((n, f, a) => n + f * (view.position[a] - this.position[a]), 0);
+    const { forward } = this.axes(seen);
+    const depth = forward.reduce((n, f, a) => n + f * (view.position[a] - seen.position[a]), 0);
     const past = Math.trunc(depth - fogStart(zone, this.level!.id));
     if (mode === 3) {
       // darker with depth; the block is read unsigned, so negative entries grow instead
