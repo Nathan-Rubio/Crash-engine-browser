@@ -1,7 +1,7 @@
 // The game's camera: it rides the zones' camera paths, following Crash, and switching paths (and so zones) through
 // their links. A port of camera_update (8002B2BC), camera_follow_player (8002A82C), the nearest-point searches
 // (8002A0C4, 8002A3EC), camera_path_move_toward (80029F6C), camera_set_path (80025A60, camera part) and
-// camera_path_eval (800296A8). Positions are x.8 world units, angles 4096 to a turn.
+// camera_path_eval (800296A8), and camera_focus_object (8002BAB4). Positions are x.8 world units, angles 4096 to a turn.
 import type { Ram } from "./ram.ts";
 
 /** What the camera needs from the interpreter. */
@@ -21,11 +21,22 @@ export interface CameraHost {
   enterZone(zone: number): void;
   /** checkpoint_save(player, &g_checkpoint, 1), when a scripted path hands over to the next one. */
   save(): void;
+  /** FUN_8004301C: the angle of (x, z). */
+  atan2(x: number, z: number): number;
+  /** gool_turn_angle (800243A0) without an object: `from` turned toward `to` by `rate` per second. */
+  turn(from: number, to: number, rate: number): number;
+  /** transform_local_point without a scale: origin + the point turned by r (pitch, yaw, roll). */
+  localPoint(point: number[], origin: number[], r: number[]): number[];
+  /** Vertex `index` of an object's current model frame in the world, or null. */
+  modelVertex(obj: number, index: number): number[] | null;
 }
 
 const ITEM0 = 0x10, ITEM1 = 0x14;
 const POS = 0x80, V56 = 0x140;
 const G_UPDATE_MASK = 9, G_GAME_MODE = 17, G_MAP_YAW = 64, G_LEVEL_DONE_FRAME = 65, G_MAP_STEP = 66;
+// the focus camera: frames since it started (scripts reset it to 0), the object and its vertex, zoom and turn speeds
+const G_FOCUS_FRAMES = 10, G_FOCUS = 36, G_FOCUS_VERTEX = 49, G_FOCUS_ZOOM = 56, G_FOCUS_TURN = 57;
+const FOCUS_DISTANCE = 0x2ab98, FOCUS_HEIGHT = 120000, FOCUS_RISE = 0x19000, FOCUS_SPIN = 0x16;
 const PLAYING = 0x100;
 
 // camera path header
@@ -65,6 +76,13 @@ export class Camera {
   private aheadFlip = 0;
   private panFlip = 0;
   private lastStep = 0;
+  // camera_focus_object's state (0x800565C4-D8): yaw step of the first 9 frames, distance, orbit angle and its
+  // per-frame step, and the yaw it orbits from
+  private focusStep = 0;
+  private focusDistance = 0;
+  private focusSpin = 0;
+  private focusSpinStep = 0;
+  private focusYaw = 0;
 
   private readonly ram: Ram;
   private readonly host: CameraHost;
@@ -123,10 +141,14 @@ export class Camera {
     const ram = this.ram;
     const player = this.host.player();
     if (!player || !this.path) return;
-    // g_updateMask: 0x10000 = camera_focus_object (death close-ups, boss intros; not ported, the camera holds still);
-    // without bit 2 the camera stays where it is (Crash falling to his death)
+    // g_updateMask: 0x10000 = camera_focus_object (Crash's death close-ups); without bit 2 the camera stays where it
+    // is (Crash falling to his death)
     const mask = this.host.global(G_UPDATE_MASK);
-    if (mask & 0x10000 || !(mask & 2)) return;
+    if (mask & 0x10000) {
+      this.focus(mask);
+      return;
+    }
+    if (!(mask & 2)) return;
     switch (ram.s16(this.path + MODE)) {
       case 0:
         this.host.setGlobal(G_GAME_MODE, PLAYING);
@@ -149,6 +171,46 @@ export class Camera {
       default:
         return;
     }
+  }
+
+  /**
+   * camera_focus_object (8002BAB4): looks at vertex g[49] of g[36]'s model. Over the first 9 frames (g[10] counts
+   * them) the yaw turns to face it; then the camera stays at that yaw (orbiting by 0x16 a frame while g_updateMask has
+   * 0x40000), rises toward 120000 above the vertex, closes in to 0x2AB98 at g[56] a frame and tips its pitch toward it
+   * at g[57] (half that when the turn left is under 0x72). Crash's death sets g[36] = himself, g[49] = 1, g[56] = 25,
+   * g[57] = 341 and the mask 0x5C73C.
+   */
+  private focus(mask: number): void {
+    const host = this.host;
+    const target = host.modelVertex(host.global(G_FOCUS), host.global(G_FOCUS_VERTEX) >> 8);
+    if (!target) return;
+    const [pos, rot] = [this.position, this.rotation];
+    const dx = (pos[0] - target[0]) >> 8;
+    const dy = (pos[1] - target[1]) >> 8;
+    const dz = (pos[2] - target[2]) >> 8;
+    const flat = Math.floor(Math.sqrt(dx * dx + dz * dz));
+    const toward = host.atan2(-dx, -dz);
+    const frames = host.global(G_FOCUS_FRAMES) | 0;
+    if (frames < 9) {
+      if (frames === 0) this.focusStep = Math.trunc(angleDiff(rot[1], toward + 0x800) / 9);
+      this.focusDistance = flat << 8;
+      this.focusSpin = 0;
+      this.focusSpinStep = FOCUS_SPIN;
+      rot[1] += this.focusStep;
+      this.focusYaw = toward + 0x800;
+      host.setGlobal(G_FOCUS_FRAMES, frames + 1);
+    }
+    const pitch = -host.atan2(dy, flat);
+    const turn = host.global(G_FOCUS_TURN) | 0;
+    rot[0] = host.turn(rot[0], pitch, angleDiff(rot[0], pitch) < 0x72 ? Math.trunc(turn / 2) : turn);
+    if (mask & 0x40000) {
+      this.focusSpin += this.focusSpinStep;
+      rot[1] += this.focusSpinStep;
+    }
+    pos[1] = approach(pos[1], target[1] + FOCUS_HEIGHT, FOCUS_RISE);
+    this.focusDistance = approach(flat << 8, FOCUS_DISTANCE, host.global(G_FOCUS_ZOOM) | 0);
+    const at = host.localPoint([0, 0, this.focusDistance], [target[0], pos[1], target[2]], [0, this.focusYaw + this.focusSpin, 0]);
+    for (let a = 0; a < 3; a++) pos[a] = at[a];
   }
 
   /**

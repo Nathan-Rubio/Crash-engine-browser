@@ -247,6 +247,10 @@ export class Gool {
       cos: (a) => this.cos(a),
       enterZone: (zone) => this.enterZone(zone),
       save: () => this.checkpointSave(this.player, 1),
+      atan2: (x, z) => this.atan2(x, z),
+      turn: (from, to, rate) => this.turn(from, to, rate, 0),
+      localPoint: (point, origin, r) => this.localPoint(point, origin, r, null),
+      modelVertex: (obj, index) => this.modelVertex(obj, index),
     });
     if (this.currentZone) this.camera.start(this.currentZone, startPath);
     // level_init_objects (80011DD0): the HUD in list 1 — lives (g[7]), fruit (g[6]) and bonus tokens (g[14]); the map
@@ -2076,21 +2080,31 @@ export class Gool {
         break;
       }
       case 6: {
-        const other = ram.r32(obj + VARS + ((w >>> 19) & 0x1c));
-        const record = ram.r32(other + ANIM);
-        const f = record ? this.modelFrame(record, ram.r32(other + ANIM_FRAME) >>> 8) : null;
-        const tgeo = f ? this.nsf.entries.get(new DataView(f.buffer, f.byteOffset).getUint32(4, true)) : undefined;
-        if (!f || !tgeo) break;
-        const dv = new DataView(f.buffer, f.byteOffset, f.byteLength);
-        const v = 0x38 + 6 * (ram.r32(pb) >>> 8);
-        if (v + 3 > f.length) break;
-        const local = [0, 1, 2].map((a) => (f[v + a] - 0x80 + dv.getInt32(8 + 4 * a, true)) * 0x400);
-        const h = new DataView(tgeo.items[0].buffer, tgeo.items[0].byteOffset);
-        const scale = this.vec(other + SCALE).map((s, a) => Math.imul(s, h.getInt32(4 + 4 * a, true)) >> 12);
-        this.setVec(va, this.localPoint(local, this.vec(other + POS), this.vec(other + ROT), scale));
+        const at = this.modelVertex(ram.r32(obj + VARS + ((w >>> 19) & 0x1c)), ram.r32(pb) >>> 8);
+        if (at) this.setVec(va, at);
         break;
       }
     }
+  }
+
+  /**
+   * Vertex `index` of an object's current model frame, in the world (x.8): the frame's bytes (x, y, z around 0x80) plus
+   * its offset, times 0x400, scaled by the object and the model, turned and placed like the object. Null without a
+   * model frame. Used by opcode 0x85 sub 6 (attachment points) and camera_focus_object (8002BAB4).
+   */
+  private modelVertex(other: number, index: number): number[] | null {
+    const ram = this.ram;
+    const record = other ? ram.r32(other + ANIM) : 0;
+    const f = record ? this.modelFrame(record, ram.r32(other + ANIM_FRAME) >>> 8) : null;
+    const tgeo = f ? this.nsf.entries.get(new DataView(f.buffer, f.byteOffset).getUint32(4, true)) : undefined;
+    if (!f || !tgeo) return null;
+    const dv = new DataView(f.buffer, f.byteOffset, f.byteLength);
+    const v = 0x38 + 6 * index;
+    if (v + 3 > f.length) return null;
+    const local = [0, 1, 2].map((a) => (f[v + a] - 0x80 + dv.getInt32(8 + 4 * a, true)) * 0x400);
+    const h = new DataView(tgeo.items[0].buffer, tgeo.items[0].byteOffset);
+    const scale = this.vec(other + SCALE).map((s, a) => Math.imul(s, h.getInt32(4 + 4 * a, true)) >> 12);
+    return this.localPoint(local, this.vec(other + POS), this.vec(other + ROT), scale);
   }
 
   /**
