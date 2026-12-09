@@ -89,12 +89,16 @@ export function screenSprites(vm: Gool, views: ObjectView[]): Sprite[] {
     } else {
       quads = objectSprites(vm, [v])[0]?.quads ?? [];
     }
+    // Whole pixels as the GTE gives them, in the screen's y-down terms: the translation is (pos.x >> 8, -pos.y >> 8)
+    // and each corner's offset is shifted down (floored) before it is added. Tiles laid edge to edge (the castle
+    // levels' rain, CasOC: rows 113 pixels apart, 112.5 high) then meet on the same line, with no gap or overlap.
+    const [px, py] = [Math.floor(v.position[0]), -Math.floor(-v.position[1])];
+    const sx = (x: number) => Math.floor(x * fx);
+    const sy = (y: number) => -Math.floor(-y * fy * SCREEN_Y);
     out.push({
-      position: [v.position[0], v.position[1], 0],
+      position: [px, py, 0],
       tpag,
-      quads: quads.map(([m, info, x0, y0, x1, y1, ...colors]) => [
-        m, info, x0 * fx, y0 * fy * SCREEN_Y, x1 * fx, y1 * fy * SCREEN_Y, ...colors,
-      ]),
+      quads: quads.map(([m, info, x0, y0, x1, y1, ...colors]) => [m, info, sx(x0), sy(y0), sx(x1), sy(y1), ...colors]),
     });
   }
   return out;
@@ -216,7 +220,10 @@ export function spriteWorlds(sprites: Sprite[], right: number[], up: number[]): 
       for (const [x, y] of [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]) {
         for (let a = 0; a < 3; a++) positions.push(Math.round(right[a] * x + up[a] * y));
       }
-      colors.push(...(rgb.length === 12 ? rgb : new Array(12).fill(128)));
+      // text glyphs bring their corner colours; sprites take the RGB of their material word, as sprite_draw (8003A76C)
+      // puts it in the quad's colour (128 = the texture as it is; the bridge levels' additive mist bands are 90)
+      const own = [0, 8, 16].map((s) => (material >>> s) & 255);
+      colors.push(...(rgb.length === 12 ? rgb : [...own, ...own, ...own, ...own]));
       materials.push(material | 0x80000000, info);
       const base = { material: 2 * q, page: 0, phase: 0, frameMask: 0, speed: 0 };
       polys.push({ ...base, verts: [first, first + 1, first + 2], corners: [0, 1, 2] });

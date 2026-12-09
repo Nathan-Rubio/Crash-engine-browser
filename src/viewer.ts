@@ -7,6 +7,11 @@ import { PAD, rotation, type Gool, type ObjectView } from "./vm.ts";
 import type { CameraPoint, Zone } from "./zones.ts";
 
 const FRAME = 1 / 30; // the game runs its logic 30 times per second
+// The PS1 screen is 512 x 240 (shown at 4:3), but the game draws only its middle 216 lines: FUN_80016A6C sets each
+// frame's draw clip to y 12 - 228 around the centre at 120, and the 12 lines above and below stay black (hidden by
+// the TV's overscan). The view shows those 216 lines: half-heights in screen lines, of the screen and of the view.
+const SCREEN_HALF = 120;
+const DRAWN_HALF = 108;
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const FOCAL = 1 / Math.tan((50 * Math.PI) / 360); // 50 degrees of vertical field of view
 const CHASE_HEIGHT = 500; // the chase camera looks at this point above Crash's feet (world units)
@@ -112,7 +117,7 @@ void main() {
   vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
   vUv = corner;
   vec2 p = uRect.xy + corner * uRect.zw;
-  gl_Position = vec4(p.x / 256.0, -p.y / 120.0, 0.0, 1.0);
+  gl_Position = vec4(p.x / 256.0, -p.y / 108.0, 0.0, 1.0); // the view is the middle 216 lines (DRAWN_HALF)
 }`;
 
 const PICTURE_FRAGMENT = `#version 300 es
@@ -248,7 +253,8 @@ export class Viewer {
   private models = new Map<string, GpuMesh | null>(); // by "eid:frame"
   private sprites: GpuMesh | null = null;
   private spriteView = ""; // game frame and camera angles the sprite quads were built for
-  private hud: GpuMesh | null = null;
+  /** Screen-space objects (HUD, the bridge levels' mist bands), one mesh per depth they sort at, farthest first. */
+  private hud: { mesh: GpuMesh; depth: number }[] = [];
   private hudFrame = -1; // game frame the HUD quads were built for
   private timer = 0;
   private pending = 0; // seconds not yet turned into game frames
@@ -297,7 +303,7 @@ export class Viewer {
 
   load(level: Level): void {
     const gl = this.gl;
-    for (const old of [this.world, this.sprites, this.hud, ...this.skies.values(), ...this.models.values(), ...this.parts.values()]) {
+    for (const old of [this.world, this.sprites, ...this.hud.map((h) => h.mesh), ...this.skies.values(), ...this.models.values(), ...this.parts.values()]) {
       this.release(old);
     }
     this.parts.clear();
@@ -305,7 +311,7 @@ export class Viewer {
     this.models.clear();
     this.sprites = null;
     this.spriteView = "";
-    this.hud = null;
+    this.hud = [];
     this.hudFrame = -1;
     gl.deleteTexture(this.pages);
     gl.deleteTexture(this.templates);
@@ -573,12 +579,13 @@ export class Viewer {
     const [near, far] = [NEAR, FAR];
     const f = this.focal();
     const dot = (a: number[]) => a[0] * eye[0] + a[1] * eye[1] + a[2] * eye[2];
-    const sx = (f * 3) / 4; // the view is always 4:3, like the PS1 screen (see render)
+    const sx = (f * 3) / 4; // f is for the whole 4:3 screen; the view is its middle 216 lines (see render)
+    const fy = (f * SCREEN_HALF) / DRAWN_HALF;
     const a = (far + near) / (far - near);
     const b = (-2 * far * near) / (far - near);
     const m = new Float32Array(16);
-    for (let i = 0; i < 3; i++) m.set([right[i] * sx, up[i] * f, forward[i] * a, forward[i]], i * 4);
-    m.set([-dot(right) * sx, -dot(up) * f, -dot(forward) * a + b, -dot(forward)], 12);
+    for (let i = 0; i < 3; i++) m.set([right[i] * sx, up[i] * fy, forward[i] * a, forward[i]], i * 4);
+    m.set([-dot(right) * sx, -dot(up) * fy, -dot(forward) * a + b, -dot(forward)], 12);
     return m;
   }
 
@@ -587,11 +594,11 @@ export class Viewer {
     return this.focal();
   }
 
-  /** The PS1 screen (512 x 240, shown at 4:3) for the screen-space objects: x right and y up in pixels from its centre. */
+  /** The PS1 screen (512 x 240) for the screen-space objects: x right and y up in pixels from its centre; the view shows its middle 216 lines. */
   private screenMatrix(): Float32Array {
     const m = new Float32Array(16);
     m[0] = 1 / 256;
-    m[5] = 1 / 120;
+    m[5] = 1 / DRAWN_HALF;
     m[10] = 1;
     m[15] = 1;
     return m;
@@ -647,12 +654,13 @@ export class Viewer {
       c.width = width;
       c.height = height;
     }
-    // black bars around a 4:3 view, the PS1 screen's shape, so the picture and the HUD sit as they did on a TV
+    // black bars around the view: the 216 lines of the 512 x 240 screen the game draws, at the screen's 4:3 shape
     gl.disable(gl.SCISSOR_TEST);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    const w = Math.min(width, Math.round((height * 4) / 3));
-    const h = Math.min(height, Math.round((width * 3) / 4));
+    const shape = (3 / 4) * (DRAWN_HALF / SCREEN_HALF); // height / width
+    const w = Math.min(width, Math.round(height / shape));
+    const h = Math.min(height, Math.round(width * shape));
     const [x0, y0] = [Math.floor((width - w) / 2), Math.floor((height - h) / 2)];
     gl.viewport(x0, y0, w, h);
     gl.scissor(x0, y0, w, h);
@@ -680,7 +688,7 @@ export class Viewer {
     const light = ({ color, amount }: Light) => [...color.map((c) => c / 255), amount / 4096];
     gl.uniform4fv(u.uPlain, light(this.level.atmosphere.plain));
     gl.uniform4fv(u.uMarked, light(this.level.atmosphere.marked));
-    gl.uniform2fv(u.uFog, zone ? [fogStart(zone, this.level.id), 2 ** zone.fogShift / 4096] : [0, 0]);
+    gl.uniform2fv(u.uFog, zone ? [fogStart(zone, this.level.id, this.level.objects.vm.global(3)), 2 ** zone.fogShift / 4096] : [0, 0]);
     gl.uniform3fv(u.uFogColor, (zone?.fogColor ?? [0, 0, 0]).map((c) => c / 255));
     gl.uniform3fv(u.uLight, this.focus()); // in the game the light follows Crash or Aku Aku
     gl.uniform1fv(u.uWobble, this.wobble.map(Math.abs));
@@ -732,15 +740,22 @@ export class Viewer {
       this.spriteView = key;
     }
     if (this.sprites) this.draw(this.sprites, objectMatrix);
-    // the HUD, over everything
+    // Screen-space objects go into the ordering table like other sprites (sprite_draw, 8003A76C: slot base + bias -
+    // (sz0 + sz1 + sz2) / 32), at depth H (FUN_8003A144), so each sorts with the world as a point at depth
+    // H - bias * 32 / 3 would: the HUD (bias 0) in front of nearly everything, the bridge levels' mist band (BridC,
+    // bias -501) far behind the bridge. Drawn depth-tested at that depth, the farthest first.
     if (this.hudFrame !== this.timer) {
-      this.release(this.hud);
-      this.hud = this.upload(objects.hud(all.filter((v) => v.screen)));
+      for (const { mesh } of this.hud) this.release(mesh);
+      const projection = objects.vm.projection || this.level.projection;
+      const groups = new Map<number, ObjectView[]>();
+      for (const v of all) if (v.screen) groups.set(v.orderBias, [...(groups.get(v.orderBias) ?? []), v]);
+      this.hud = [...groups]
+        .map(([bias, group]) => ({ mesh: this.upload(objects.hud(group)), depth: projection - bias * ORDER_SLOT }))
+        .sort((a, b) => b.depth - a.depth);
       this.hudFrame = this.timer;
     }
-    gl.disable(gl.DEPTH_TEST);
-    this.draw(this.hud!, this.screenMatrix());
-    gl.enable(gl.DEPTH_TEST);
+    // the screen matrix gives w = 1: a depth bias of 1 - depth puts the quads at that depth (see the vertex shader)
+    for (const { mesh, depth } of this.hud) this.draw(mesh, this.screenMatrix(), IDENTITY, 1 - depth);
   }
 
   /**
@@ -755,7 +770,7 @@ export class Viewer {
     const s16 = (v: number) => (v << 16) >> 16;
     const { forward } = this.axes(seen);
     const depth = forward.reduce((n, f, a) => n + f * (view.position[a] - seen.position[a]), 0);
-    const past = Math.trunc(depth - fogStart(zone, this.level!.id));
+    const past = Math.trunc(depth - fogStart(zone, this.level!.id, this.level!.objects.vm.global(3)));
     if (mode === 3) {
       // darker with depth; the block is read unsigned, so negative entries grow instead
       const d = past < 1 ? 0 : past >> 2;
@@ -872,8 +887,11 @@ function worldEffect({ flags }: Zone): number {
   return [0x10, 0x100, 0x200].find((f) => flags & f) ?? 0;
 }
 
-/** Depth where the fog begins (world_draw_fog, 80019BCC). */
-function fogStart(zone: Zone, level: number): number {
-  if (level === 0x14 || level === 0x16) return zone.far - 1600; // the game also moves it with g[3], taken as 0 here
+/**
+ * Depth where the fog begins (world_draw_fog, 80019BCC). In levels 0x14 and 0x16 a script swings g[3] between about
+ * 70 and 175, 12.5 units of depth each, so the fog breathes in and out.
+ */
+function fogStart(zone: Zone, level: number, g3: number): number {
+  if (level === 0x14 || level === 0x16) return Math.floor(zone.far - 1600 - (g3 * 0xc80) / 256);
   return zone.far - 800 - (zone.fogShift === 1 ? 1200 : 0);
 }
