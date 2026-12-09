@@ -42,7 +42,7 @@ for (const id of ids.sort()) {
     const vm = new Gool(nsf, parseInt(id, 16), goolMap(nsd), zones, startZone(nsd), trig, startPath(nsd));
     vm.spawnEntities();
     if (!vm.crash()) return null;
-    // past the warp-in, and past frame 60 (Crash's script allows a spin 60 frames after the last one, at frame 0)
+    // past the warp-in (in idle, after frame 70)
     for (let f = 0; f < 120 && !(f > 70 && vm.crash()!.state === 1); f++) step(vm, 0);
     return vm;
   };

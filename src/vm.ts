@@ -142,7 +142,11 @@ export class Gool {
   /** g_solidObjectBoxes: boxes of the touchable objects this frame (8001EEA8), for touches, floors and walls. */
   private readonly solids: Solid[] = [];
   private current = 0;
-  private frameCount = 1;
+  // g_frameCount: the root-counter clock (about 1034 ticks a second) / 0x22, i.e. 30 Hz frames since the console
+  // booted, so already in the thousands when a level starts. Scripts compare it with fields that start at 0: Crash's
+  // spin budget (spin.code: p14 = 300) is only full when frame - last_spin_frame >= 300; from 1 he could spin only
+  // once per 2 s for the first 10 s of every level. One minute of title screen and map is a plausible start.
+  private frameCount = 1800;
   private gameTimer = 0;
   private readonly dt = 34; // milliseconds per 30 Hz frame, as the game measures it
   private seed = 0x1234;
