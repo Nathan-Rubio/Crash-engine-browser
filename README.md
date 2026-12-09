@@ -28,6 +28,12 @@ screen and finishing a level go back to the island map. When the game switches l
 fruit, the levels reached, where Crash stands on the map), so the title level and the levels you play need to be in
 the selection; a level whose files are missing starts the current one again instead.
 
+Saving works as on the console, through the game's own screens: LOAD GAME and PASSWORD on the title menu, the save
+screen after a bonus round or a gem, and the password shown instead. Memory card slot 1 holds a raw 128 KB PS1 card
+image kept in the browser's storage, so saves stay between visits. **Memory card** puts in another card image (a
+DuckStation `.mcd`, for instance, so saves go both ways) and **Save card file** downloads the current one. On the card
+screens X confirms, Triangle (I) goes back and Circle (L) asks for a password.
+
 The Scripts tab shows the level's GOOL scripts decompiled into readable pseudo-code, one object type at a time.
 
 ## GOOL decompiler
@@ -62,6 +68,7 @@ decompile cleanly.
 | `src/vm.ts` | GOOL interpreter ported from the game: per-zone spawning (crate stacks included), states, events, bytecode, animation, physics, touch tests between Crash and objects, Crash's pad input and run physics, the HUD objects, checkpoints (save, restore after a death), the screen fade, the pause, the update mask, level switch requests |
 | `src/gool/decompile.ts` | GOOL decompiler: lifts bytecode into expressions, builds control flow, structures it and prints pseudo-code |
 | `src/gool/names.json` | names the decompiler uses for variables, globals, events, buttons and per-entry states |
+| `src/memcard.ts` | the memory card: a raw PS1 card image (directory, blocks, format) and the game's card driver ported (card checks, the slot list with titles and icons, load, save, format), behind the GOOL card commands the title level's card screens use |
 | `src/collision.ts` | collision ported from the game: zone octrees, floor/wall/ceiling steps, solid objects (crates to stand on, object walls, crates hit from below), ray and ground queries |
 | `src/model.ts` | SVTX/CVTX frame + TGEO model to world-style geometry |
 | `src/objects.ts` | turns running objects into model matrices, camera-facing sprites, and the screen-space HUD (sprites and printf text in the game's fonts) |
@@ -80,9 +87,10 @@ decompile cleanly.
 | `test/collision.ts` | drops and walks a probe at Crash's start in every level: `node test/collision.ts <extracted folder> [level ids]` |
 | `test/touch.ts` | Crash against crates (landing, spinning) and fruit in every level: `node test/touch.ts <extracted folder> [level ids]` |
 | `test/player.ts` | plays Crash in every level (jump, run, spin) with a scripted pad: `node test/player.ts <extracted folder> [level ids]` |
+| `test/memcard.ts` | saves to a blank card (or a copy of one given) through the game's save screen, then loads it back from the title menu: `node test/memcard.ts <extracted folder> [card image]` |
 | `test/sound.ts` | plays every level with sound and reports music and effects: `node test/sound.ts <extracted folder> [level ids] [--wav <level>]` |
 
 ## Next
 
-The focus camera (death close-ups, boss intros), demo playback (the title plays recorded demos when left alone; in the
-engine Crash just stands in them), memory card saves and passwords, SLST draw order.
+Demo playback (the title plays recorded demos when left alone; in the engine Crash just stands in them), the thunder
+sound in the storm levels, and the dark levels' own lighting (the engine puts the light at the camera).

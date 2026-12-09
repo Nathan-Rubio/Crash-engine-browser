@@ -4,6 +4,7 @@ import { LEVEL_NAMES } from "./levels.ts";
 import { Atmosphere } from "./atmosphere.ts";
 import { readExe, type ExeTables } from "./exe.ts";
 import { buildMesh, STRIDE } from "./mesh.ts";
+import { CARD_SIZE, CardDriver, CardImage } from "./memcard.ts";
 import { entryCount, goolMap, loadingBanner, projection, startPath, startZone } from "./nsd.ts";
 import { modelFrame, objectSprites, screenSprites, spriteWorlds } from "./objects.ts";
 import { entryName, loadNsf, NULL_EID, TYPES, type Nsf } from "./nsf.ts";
@@ -43,6 +44,37 @@ let scripts: {
 let exeTables: ExeTables | null = null;
 /** Sound effects and music; the browser lets them start at the first click or key press. */
 const audio = new AudioOutput();
+
+/**
+ * Memory card slot 1: a raw 128 KB card image (DuckStation's .mcd format) kept in the browser's storage, so saves stay
+ * between visits. The driver lives as long as the page, like the game's, which allocates it at boot.
+ */
+const CARD_KEY = "nsf-engine.memcard";
+function storedCard(): CardImage {
+  try {
+    const text = localStorage.getItem(CARD_KEY);
+    if (text) {
+      const raw = atob(text);
+      if (raw.length === CARD_SIZE) return keep(new CardImage(Uint8Array.from(raw, (c) => c.charCodeAt(0))));
+    }
+  } catch {
+    // no storage (private window) or a broken entry: start with a blank card
+  }
+  return keep(new CardImage());
+}
+function keep(image: CardImage): CardImage {
+  image.onChange = () => {
+    let raw = "";
+    for (let i = 0; i < image.data.length; i += 0x8000) raw += String.fromCharCode(...image.data.subarray(i, i + 0x8000));
+    try {
+      localStorage.setItem(CARD_KEY, btoa(raw));
+    } catch {
+      // storage full or unavailable: the card lasts until the page closes
+    }
+  };
+  return image;
+}
+const memoryCard = new CardDriver(storedCard());
 
 const hex = (n: number) => n.toString(16).toUpperCase().padStart(2, "0");
 const bytes = async (f: File) => new Uint8Array(await f.arrayBuffer());
@@ -84,6 +116,7 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array, carried: Int32Array | 
     id === 0x19 ? (reached: (node: number) => boolean) => new Map(solid.map(([eid, w]) => [eid, build([withNodes(w, reached)])])) : undefined;
   const vm = new Gool(nsf, id, goolMap(nsd), [...zones.keys()], startZone(nsd), exeTables ?? computedTrig(), startPath(nsd), carried);
   running = vm;
+  vm.card = memoryCard;
   audio.sound.start(nsf, id, vm);
   vm.sound = audio.sound;
   const spawned = vm.spawnEntities();
@@ -237,6 +270,31 @@ for (const id of ["folder", "files"]) {
     showFiles([...input.files]).catch((err) => (status.textContent = `Could not read the files: ${err}`));
   });
 }
+
+// Memory card: put in a card image (a DuckStation .mcd, for instance) or save the current one as a file
+$<HTMLInputElement>("cardFile").addEventListener("change", async (e) => {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  const data = await bytes(file);
+  input.value = "";
+  if (data.length !== CARD_SIZE) {
+    status.textContent = `${file.name} is not a memory card image: a raw PS1 card is ${CARD_SIZE} bytes (DuckStation's .mcd, .mcr).`;
+    return;
+  }
+  const image = keep(new CardImage(data));
+  image.onChange?.();
+  memoryCard.insert(image);
+  const saves = image.files().filter((f) => f.name.startsWith("BASCUS-94900")).length;
+  status.textContent = `Memory card: ${file.name} is in slot 1 (${image.files().length} files, ${saves} Crash Bandicoot saves).`;
+});
+$("cardSave").addEventListener("click", () => {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([memoryCard.card.data.slice()], { type: "application/octet-stream" }));
+  link.download = "nsf-engine-card.mcd";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+});
 
 type Tab = "tab3d" | "tabEntries" | "tabScripts";
 function showTab(id: Tab): void {

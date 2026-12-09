@@ -3,6 +3,7 @@
 // World collision is in collision.ts; sound in audio/sound.ts.
 import type { Sound } from "./audio/sound.ts";
 import { Camera } from "./camera.ts";
+import type { CardDriver, CardHost } from "./memcard.ts";
 import { boxesTouch, Collision, computedWallTables, type Solid } from "./collision.ts";
 import { entryName, NULL_EID, type Nsf } from "./nsf.ts";
 import { projectionDistance } from "./nsd.ts";
@@ -53,6 +54,8 @@ export interface Trig {
   atan: Int16Array;
   wallDisc?: Uint32Array;
   wallSearch?: Int8Array;
+  /** g_uvTemplates (sprite frame sizes, for the memory card's icons); 16 x 16 when missing. */
+  uvTemplates?: Uint8Array;
 }
 
 /**
@@ -164,6 +167,10 @@ export class Gool {
   private view: ScreenView | null = null;
   /** Where the sound opcodes go; null = no sound (as the game with sound off). */
   sound: Sound | null = null;
+  /** The memory card driver (it outlives the level); null = the card commands do nothing. */
+  card: CardDriver | null = null;
+  /** Texture pages the scripts wrote to since the viewer last looked (the card's save icons). */
+  readonly pageEdits = new Set<Uint8Array>();
   /** g_checkpoint (80057974): where Crash comes back after dying (checkpoint_save / checkpoint_restore). */
   private checkpoint: Checkpoint | null = null;
   private fade = 0; // black over the screen this frame, 0-1 (frame_end's fade)
@@ -272,9 +279,12 @@ export class Gool {
         global: (n) => this.global(n),
         setGlobal: (n, v) => ram.w32(this.globals + 4 * n, v),
         killAll: () => this.killAll(),
+        // DAT_8005640C = -1 in both: the music fades back in (quitting the island map's pause screen to the title menu)
         unpause: (notify) => {
           const pauseObject = this.global(12) | 0;
-          if (notify && this.paused && pauseObject) this.sendEvent(0, pauseObject, 0xc00, 1, this.argBuffer([0]));
+          const closing = notify && this.paused && pauseObject !== 0;
+          if (closing) this.sendEvent(0, pauseObject, 0xc00, 1, this.argBuffer([0]));
+          if (closing || !notify) this.sound?.pause(false);
           this.paused = false;
         },
         setZone: (zone) => this.camera.start(zone, 0),
@@ -291,7 +301,9 @@ export class Gool {
     const g = (n: number, v: number) => this.ram.w32(this.globals + 4 * n, v);
     g(69, -1); g(108, 0); g(5, 0); g(25, 0); g(26, 0); g(27, 0); g(28, 0); g(29, 0); g(47, 1); g(63, 0); g(72, 0);
     g(67, 1); g(20, 99); g(46, 1); g(100, 0); g(101, 0); g(113, 1); g(24, this.global(31));
-    // it also clears the 0x200-byte g_entityRecords and calls FUN_8003d1b4; neither is ported
+    // FUN_8003D1B4: the memory card file loaded or saved this session is forgotten (it also clears the 0x200-byte
+    // g_entityRecords, not ported)
+    this.card?.forget();
   }
 
   /** gool_list_foreach_postorder(gool_object_kill) over every list; in the title level the player goes too. */
@@ -637,6 +649,72 @@ export class Gool {
     this.ram.w32(this.globals + 4 * 106, fade);
     this.fade = Math.max(0, Math.min(0x100, black)) / 0x100;
     this.ram.w32(this.globals + 4 * 9, g(4));
+    this.card?.update(this.cardHost);
+  }
+
+  /** What the memory card driver reads and writes: globals, the slot names (g[80]) and the slot icons (g[81]). */
+  private readonly cardHost: CardHost = {
+    global: (n) => this.global(n),
+    setGlobal: (n, v) => this.ram.w32(this.globals + 4 * n, v),
+    setText: (index, text) => this.cardText(index, text),
+    putImage: (frame, palette, pixels) => {
+      for (const [mode, data] of [[2, palette], [1, pixels]] as const) {
+        const r = data && this.spriteRect(this.global(81), frame, mode);
+        if (!r || !data) continue;
+        for (let y = 0; y < r.h; y++) r.page.set(data.subarray(2 * r.w * y, 2 * r.w * (y + 1)), 512 * (r.y + y) + 2 * r.x);
+        this.pageEdits.add(r.page);
+      }
+    },
+    getImage: (frame) => {
+      const read = (mode: 1 | 2) => {
+        const r = this.spriteRect(this.global(81), frame, mode);
+        const out = new Uint8Array(mode === 2 ? 32 : 128);
+        for (let y = 0; r && y < r.h && 2 * r.w * (y + 1) <= out.length; y++) {
+          out.set(r.page.subarray(512 * (r.y + y) + 2 * r.x, 512 * (r.y + y) + 2 * (r.x + r.w)), 2 * r.w * y);
+        }
+        return out;
+      };
+      return { palette: read(2), pixels: read(1) };
+    },
+    progressReset: () => this.progressReset(),
+  };
+
+  /**
+   * FUN_8001A754: 40 characters over string `index` of the text record at g[80] (the strings follow its 12-byte head),
+   * mapped as the game does: 7 bits, control characters to spaces, { } to ( ), ~ to {, % to }; padded with spaces.
+   */
+  private cardText(index: number, text: string): void {
+    const ram = this.ram;
+    const rec = this.global(80);
+    if (!rec) return;
+    let p = rec + 12;
+    for (let n = 0; n < index; p++) if (!ram.u8at(p)) n++;
+    for (let k = 0; k < 40; k++) {
+      let c = k < text.length ? text.charCodeAt(k) & 0x7f : 0x20;
+      if (c < 0x20) c = 0x20;
+      c = ({ 0x7b: 0x28, 0x7d: 0x29, 0x7e: 0x7b, 0x25: 0x7d } as Record<number, number>)[c] ?? c;
+      ram.w8(p + k, c);
+    }
+  }
+
+  /**
+   * FUN_8001A5F4: where frame `frame` of sprite record `rec` keeps its pixels (mode 1) or palette (mode 2) inside its
+   * texture page: halfword column x, row y, width w in halfwords, height h.
+   */
+  private spriteRect(rec: number, frame: number, mode: 1 | 2): { page: Uint8Array; x: number; y: number; w: number; h: number } | null {
+    const ram = this.ram;
+    if (!rec) return null;
+    const kind = ram.u8at(rec);
+    const f = kind === 2 ? rec + 8 * frame + 8 : kind === 5 ? rec + 16 * frame + 12 : 0;
+    const page = f ? this.nsf.textures.get(ram.eidAt(rec + 4)) : undefined;
+    if (!f || !page) return null;
+    const info = ram.r32(f + 4);
+    const fourBit = ((info >>> 20) & 3) === 0;
+    if (mode === 2) return { page, x: (ram.u8at(f + 3) & 0xf) << 4, y: (info >>> 6) & 0x7f, w: fourBit ? 16 : 256, h: 1 };
+    const t = this.trig.uvTemplates;
+    const template = (info >>> 22) * 8;
+    const width = t ? t[template + 2] + 1 : 16;
+    return { page, x: (info >>> 12) & 0xfe, y: (info & 0x1f) << 2, w: fourBit ? width >> 2 : width >> 1, h: t ? t[template + 5] + 1 : 16 };
   }
 
   /**
@@ -830,6 +908,14 @@ export class Gool {
   picture(): { eid: number; scroll: number[] } | null {
     const p = this.screens?.picture();
     return p ? { eid: this.ram.r32(p.mdat + 4) >>> 0, scroll: p.scroll } : null;
+  }
+
+  /**
+   * The screen is cleared to the zone's colour this frame (g_updateMask 0x2000, frame_end); without it, to black (the
+   * memory card screens turn it off along with the world).
+   */
+  skyCleared(): boolean {
+    return (this.drawMask & 0x2000) !== 0;
   }
 
   /** The world geometry is drawn this frame (g_updateMask bit 1, game_loop). */
@@ -2008,8 +2094,8 @@ export class Gool {
         this.push(obj, Number(b[0] <= p[0] && b[1] <= p[1] && b[2] <= p[2] && p[0] < b[3] && p[1] < b[4] && p[2] < b[5]));
         break;
       }
-      case 15:
-        ram.w32(obj + RESULT, 0);
+      case 15: // memory card command imm (FUN_8003D4EC) with the raw value at B
+        ram.w32(obj + RESULT, this.card ? this.card.command(imm, pb ? ram.r32(pb) : 0, this.cardHost) : 0);
         break;
     }
   }

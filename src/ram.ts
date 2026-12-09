@@ -56,6 +56,10 @@ export class Ram {
     const o = this.at(a, 1);
     return o < 0 ? 0 : this.u8[o];
   }
+  w8(a: number, v: number): void {
+    const o = this.at(a, 1);
+    if (o >= 0) this.u8[o] = v;
+  }
 
   /**
    * Copies an entry in with the layout the game uses once an entry is loaded: magic, EID, type, item count, then a

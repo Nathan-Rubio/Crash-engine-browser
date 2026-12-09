@@ -342,9 +342,11 @@ export class Viewer {
     this.gl.deleteTexture(mesh.materials);
   }
 
+  /** A new texture, bound on a unit of its own (3) so that making one never replaces what units 0-2 hold for drawing. */
   private texture(target: number): WebGLTexture {
     const gl = this.gl;
     const texture = gl.createTexture()!;
+    gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(target, texture);
     gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -420,6 +422,17 @@ export class Viewer {
       const seen = this.objectEye();
       const view = { ...this.axes(seen), focal: this.screenFocal(), eye: seen === this ? undefined : [...seen.position] };
       objects.vm.tick(this.position, this.yaw, this.buttons(), view);
+      // texture pages the scripts wrote to (the memory card's save icons)
+      if (objects.vm.pageEdits.size && this.gl && this.level) {
+        const gl = this.gl;
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.pages);
+        for (const page of objects.vm.pageEdits) {
+          const i = this.level.pages.indexOf(page);
+          if (i >= 0) gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, 512, 128, 1, gl.RED_INTEGER, gl.UNSIGNED_BYTE, page);
+        }
+        objects.vm.pageEdits.clear();
+      }
       // the game's fade to and from black (deaths, respawns); the bars around the 4:3 view are black anyway
       if (objects.vm.nextLevel !== -1 && !this.levelAsked) {
         this.levelAsked = true;
@@ -666,7 +679,7 @@ export class Viewer {
     gl.scissor(x0, y0, w, h);
     gl.enable(gl.SCISSOR_TEST);
     const zone = this.zone();
-    const [r, g, b] = zone?.skyColor ?? [0, 0, 0];
+    const [r, g, b] = (this.level?.objects.vm.skyCleared() !== false && zone?.skyColor) || [0, 0, 0];
     gl.clearColor(r / 255, g / 255, b / 255, 1);
     gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
