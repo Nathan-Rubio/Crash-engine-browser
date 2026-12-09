@@ -21,6 +21,13 @@ const SPRITE_HALF_SIZE = 200; // sprite_draw: 200 << scale shift
 /** Size shift the game derives from the scale (|scale.x| / 0x6A8F, with 0x1000 = 1). */
 const sizeShift = (view: ObjectView) => Math.floor((Math.abs(view.scale[0]) * 4096) / 0x6a8f);
 
+/**
+ * The x and y factors FUN_8003A144 puts in a sprite's matrix: the object's scale shifted down by the size shift (the
+ * quads are shifted up by it). Fruit, for one, is 0.675 x 0.844, so narrower and smaller than the bare 200-unit quad.
+ */
+const spriteScale = (view: ObjectView, shift: number) =>
+  [0, 1].map((a) => Math.trunc(Math.round(view.scale[a] * 4096) / 2 ** shift) / 4096);
+
 /** One frame of an SVTX/CVTX model in its own coordinates, or null if its data is not in this level. */
 export function modelFrame(nsf: Nsf, eid: number, frame: number): World | null {
   const e = nsf.entries.get(eid);
@@ -40,18 +47,22 @@ export function modelMatrix(view: ObjectView): Float32Array<ArrayBuffer> {
   return out;
 }
 
-/** Sprite quads for the sprite objects in `views` (record kinds 2 and 5). */
-export function objectSprites(vm: Gool, views: ObjectView[]): Sprite[] {
+/**
+ * Sprite quads for the sprite objects in `views` (record kinds 2 and 5): in the record's own units, or with `scaled`
+ * (world sprites) times the object's scale as the game's sprite matrix has it.
+ */
+export function objectSprites(vm: Gool, views: ObjectView[], scaled = false): Sprite[] {
   const ram = vm.ram;
   const out: Sprite[] = [];
   for (const v of views) {
     const frames = Math.max(1, ram.u16(v.record + 2));
     const frame = Math.min(v.frame, frames - 1);
     const shift = sizeShift(v);
+    const [fx, fy] = scaled ? spriteScale(v, shift) : [1, 1];
     if (v.kind === 2) {
       const at = v.record + 8 + 8 * frame;
       const h = SPRITE_HALF_SIZE << shift;
-      out.push({ position: v.position, tpag: v.eid, quads: [[ram.r32(at), ram.r32(at + 4), -h, h, h, -h]] });
+      out.push({ position: v.position, tpag: v.eid, quads: [[ram.r32(at), ram.r32(at + 4), -h * fx, h * fy, h * fx, -h * fy]] });
     } else if (v.kind === 5) {
       const pieces = ram.r32(v.record + 8);
       const quads: number[][] = [];
@@ -59,7 +70,7 @@ export function objectSprites(vm: Gool, views: ObjectView[]): Sprite[] {
         const at = v.record + 12 + 16 * (frame * pieces + p);
         // piece rectangle [x0, y0, x1, y1], y up; sprite_draw_piece's first corner is (x0, y1), its third (x0, y0)
         const r = [8, 10, 12, 14].map((o) => ram.s16(at + o) << shift);
-        quads.push([ram.r32(at), ram.r32(at + 4), r[0], r[3], r[2], r[1]]);
+        quads.push([ram.r32(at), ram.r32(at + 4), r[0] * fx, r[3] * fy, r[2] * fx, r[1] * fy]);
       }
       out.push({ position: v.position, tpag: v.eid, quads });
     }
@@ -80,7 +91,7 @@ export function screenSprites(vm: Gool, views: ObjectView[]): Sprite[] {
   for (const v of views) {
     if (!v.screen) continue;
     const shift = sizeShift(v);
-    const [fx, fy] = [0, 1].map((a) => Math.trunc(Math.round(v.scale[a] * 4096) / 2 ** shift) / 4096);
+    const [fx, fy] = spriteScale(v, shift);
     let tpag = v.eid;
     let quads: number[][];
     if (v.kind === 4 && v.text) {

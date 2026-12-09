@@ -106,7 +106,7 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array, carried: Int32Array | 
         const model = modelFrame(nsf, eid, frame);
         return model ? build([model]) : null;
       },
-      sprites: (views, right, up) => build(spriteWorlds(objectSprites(vm, views), right, up)),
+      sprites: (views, right, up) => build(spriteWorlds(objectSprites(vm, views, true), right, up)),
       hud: (views) => build(spriteWorlds(screenSprites(vm, views), [1, 0, 0], [0, 1, 0])),
     },
     picture: (eid) => decodePicture(nsf, eid),

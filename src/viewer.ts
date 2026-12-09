@@ -743,15 +743,18 @@ export class Viewer {
     // Screen-space objects go into the ordering table like other sprites (sprite_draw, 8003A76C: slot base + bias -
     // (sz0 + sz1 + sz2) / 32), at depth H (FUN_8003A144), so each sorts with the world as a point at depth
     // H - bias * 32 / 3 would: the HUD (bias 0) in front of nearly everything, the bridge levels' mist band (BridC,
-    // bias -501) far behind the bridge. Drawn depth-tested at that depth, the farthest first.
+    // bias -501) far behind the bridge. Drawn depth-tested at that depth, the farthest first. A positive bias can put
+    // that depth inside the near plane (collected fruit flying to the counter: bias 25, 288 - 267 = 21 units), which
+    // the ordering table does not have: such groups stay just beyond it, still drawn in their order (equal depths pass).
     if (this.hudFrame !== this.timer) {
       for (const { mesh } of this.hud) this.release(mesh);
       const projection = objects.vm.projection || this.level.projection;
       const groups = new Map<number, ObjectView[]>();
       for (const v of all) if (v.screen) groups.set(v.orderBias, [...(groups.get(v.orderBias) ?? []), v]);
       this.hud = [...groups]
-        .map(([bias, group]) => ({ mesh: this.upload(objects.hud(group)), depth: projection - bias * ORDER_SLOT }))
-        .sort((a, b) => b.depth - a.depth);
+        .map(([bias, group]) => ({ mesh: this.upload(objects.hud(group)), at: projection - bias * ORDER_SLOT }))
+        .sort((a, b) => b.at - a.at)
+        .map(({ mesh, at }) => ({ mesh, depth: Math.max(NEAR + 1, at) }));
       this.hudFrame = this.timer;
     }
     // the screen matrix gives w = 1: a depth bias of 1 - depth puts the quads at that depth (see the vertex shader)
