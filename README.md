@@ -92,5 +92,6 @@ decompile cleanly.
 
 ## Next
 
-Demo playback (the title plays recorded demos when left alone; in the engine Crash just stands in them) and the thunder
-sound in the storm levels.
+The thunder sound in the storm levels. Demos play from their recordings, but some drift from the recorded run before the
+end (Crash dies in Jungle Rollers, Papu Papu and Jaws of Darkness), because the engine's physics and timing are not yet
+exact enough to replay them frame for frame.

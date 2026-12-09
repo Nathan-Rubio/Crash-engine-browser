@@ -48,7 +48,15 @@ const RUN = {
 };
 /** lighting_preset's brightness for lighting codes 0x30-0x3F, in percent (0x80052CE4). */
 const FLOOR_LIGHT = [2, 16, 30, 44, 58, 72, 86, 100, 112, 124, 136, 148, 160, 172, 184, 196];
-const PLAYING = 0x100; // g[17] (g_gameMode) while the player has control
+const PLAYING = 0x100;
+
+/** FUN_800175D0: frame_end's frame time for a gap between time stamps (17, 34 or 51; longer gaps as they are). */
+function frameTime(gap: number): number {
+  if (gap < 0) return 0x22;
+  if (gap < 0x13) return 0x11;
+  if (gap <= 0x23) return 0x22;
+  return gap < 0x35 ? 0x33 : gap;
+} // g[17] (g_gameMode) while the player has control
 
 /** Tables from SCUS_949.00 (see exe.ts); the wall tables are computed when missing. */
 export interface Trig {
@@ -155,7 +163,19 @@ export class Gool {
   private gameTimer = 0;
   /** Checkpoint restores so far (see DarkSource.restores). */
   private restores = 0;
-  private readonly dt = 34; // milliseconds per 30 Hz frame, as the game measures it
+  /** Milliseconds this frame, as the game measures it (g_prevFrame +0x84): 34 at 30 Hz, a demo's recorded times. */
+  private dt = 34;
+  /**
+   * g_demoMode: 0 none, 2 a recording (PBAK) is playing, 3 one waits to start (`demoPending`) or has ended. A level
+   * opened in game mode 0x600 (the title left alone) plays its recording.
+   */
+  private demoMode = 0;
+  private demoPending = false;
+  /** The recording (PBAK item): see demoStart. */
+  private demo: DataView | null = null;
+  /** The next pad record (DAT_800566A8) and the last frame's time stamp (g_curFrame +0x7C). */
+  private demoRecord = 0;
+  private demoStamp = 0;
   private seed = 0x1234;
   /** Objects stopped for running away (no animation wait within MAX_STEPS instructions) or an unknown opcode. */
   faults = 0;
@@ -268,6 +288,7 @@ export class Gool {
       modelVertex: (obj, index) => this.modelVertex(obj, index),
     });
     if (this.currentZone) this.camera.start(this.currentZone, startPath);
+    if ((this.global(17) | 0) === 0x600) this.demoPick();
     // level_init_objects (80011DD0): the HUD in list 1 — lives (g[7]), fruit (g[6]) and bonus tokens (g[14]); the map
     // and three other levels have none, and so do the leftover levels without GOOL entries (04)
     if (![0x19, 0x2d, 0x38, 0x39].includes(level) && (goolMap[4] ?? NULL_EID) !== NULL_EID && goolMap[4]) {
@@ -366,6 +387,13 @@ export class Gool {
     }
     this.currentZone = zone;
     this.zoneReady = true;
+    // zone_apply_visuals: g[30] = the zone's flags (header +0x2FC; 0x2000 bonus round, 0x10000 the intro's cues)
+    this.ram.w32(this.globals + 4 * 30, this.zoneFlagsOf(zone));
+  }
+
+  /** The zone's flags (header +0x2FC). */
+  private zoneFlagsOf(zone: number): number {
+    return this.ram.r32(this.ram.r32(zone + ITEM0) + 0x2fc);
   }
 
   /** zone_spawn_pending_entities (80025928): spawns the entities of every neighbour zone flagged 2. */
@@ -550,10 +578,14 @@ export class Gool {
     const ram = this.ram;
     this.eye = [...camera];
     this.view = view;
+    // game_loop: a recording waiting to start begins once Crash exists
+    if (this.demoPending && this.crashAlive && this.nextLevel === -1) this.demoStart();
     // pad_update: up cancels down, left cancels right; "pressed" leaves out L3/R3 (0x600)
     let held = buttons;
     if (held & PAD.UP) held &= ~PAD.DOWN;
     if (held & PAD.LEFT) held &= ~PAD.RIGHT;
+    if (this.demoMode === 2) held = this.demoPad(held);
+    else if (this.demoMode === 3) held = 0;
     this.padPrevHeld = this.padHeld;
     this.padPrevPressed = this.padPressed;
     this.padHeld = held;
@@ -563,7 +595,7 @@ export class Gool {
     if (this.nextLevel === -1 && this.level !== 0x19 && [0x200, 0x300, 0x400].includes(this.global(17) | 0)) this.nextLevel = 0x19;
     if (this.nextLevel !== -1) return;
     // Start toggles the pause (not on the title, 2D and special levels, unless g[74] allows it)
-    if (this.padPressed & PAD.START && this.crashAlive) this.togglePause();
+    if (this.padPressed & PAD.START && this.crashAlive && !this.demoMode) this.togglePause();
     // g[15], the camera's yaw: the viewer's, or in the title level the game camera's (the island map turns with it);
     // 0 under zone flag 0x1000, whose objects are seen without yaw (objectCamera)
     if (this.specialView()) this.cameraYaw = 0;
@@ -579,6 +611,11 @@ export class Gool {
     if (!this.zoneReady) this.enterZone(this.currentZone);
     if (this.crashAlive && this.camera.path) {
       if (!this.paused) this.camera.update();
+      // a recording steers by the game camera's yaw of this frame (g[15] after camera_update), whatever the view
+      if (this.demoMode === 2 && !this.specialView()) {
+        this.cameraYaw = this.camera.rotation[1] & 0xfff;
+        ram.w32(this.globals + 4 * 15, this.cameraYaw);
+      }
     } else if (!this.screens) {
       const at = this.crashAlive ? ram.r32(this.player + ZONE) : this.zoneHolding(camera.map((v) => Math.round(v * 256)));
       if (at) this.enterZone(at);
@@ -790,9 +827,8 @@ export class Gool {
    * (every entity may spawn again: broken crates come back), and Crash goes back to the checkpoint's place. Restoring
    * the entity flags and the box count only happens after a level reload, which the engine never needs.
    */
-  private checkpointRestore(): void {
+  private checkpointRestore(cp = this.checkpoint): void {
     const ram = this.ram;
-    const cp = this.checkpoint;
     if (!cp || !this.crashAlive) return;
     const g = (n: number, v: number) => ram.w32(this.globals + 4 * n, v);
     g(60, 0);
@@ -848,9 +884,80 @@ export class Gool {
       if (this.level === 0x17) g(8, obj < -0xff || obj > 0 ? obj : 0);
     }
     if (![5, 0xe, 0x14, 0x16, 0x17, 0x22, 0x2e, 0x28, 0x2a].includes(this.level)) g(8, 0);
-    g(67, 1); g(62, 0); g(65, 0); g(66, 0); g(76, 0); g(74, 0);
+    g(67, 1); g(62, 0); g(65, 0); g(66, 0); g(74, 0);
+    if (this.demoMode !== 2) g(76, 0); // the demo's DEMO sign stays
     g(107, 0x20);
     if ((this.global(17) | 0) !== 0x600) g(106, 0x120);
+  }
+
+  // ---------------------------------------------------------------------------------------------------- demos
+
+  /**
+   * FUN_8002EABC (the level opening in game mode 0x600): the level's recording (PBAK, named pb<n><level>B) waits to
+   * start; a level without one ends the demo mode (g_gameMode 0) unless it is the title.
+   */
+  private demoPick(): void {
+    const all = [...this.nsf.entries.values()].filter((e) => e.type === 19);
+    if (!all.length) {
+      if (this.level !== 0x19) this.ram.w32(this.globals + 4 * 17, 0);
+      return;
+    }
+    // the game picks pb<n> with n random below the count; every level has just pb0
+    const item = (all.find((e) => entryName(e.eid)[2] === "0") ?? all[0]).items[0];
+    this.demo = new DataView(item.buffer, item.byteOffset, item.byteLength);
+    this.demoPending = true;
+    this.demoMode = 3;
+  }
+
+  /**
+   * demo_start (8002E98C): the DEMO sign (DispC subtype 8 in list 1), then the recording's state: +4 random seed,
+   * +0xC game timer, +0x50C the last frame's time stamp, +0x510 Crash's box (object +0x08-+0x1F), and +0x10 a
+   * checkpoint to restore (Crash's place, the camera's zone, path and progress).
+   */
+  private demoStart(): void {
+    const d = this.demo!;
+    const w = (at: number) => d.getInt32(at, true);
+    this.demoPending = false;
+    this.spawn(this.lists[1], 4, 8, 2, this.argBuffer([0x8e7, 0x4e19]), true);
+    this.demoMode = 2;
+    this.demoRecord = 0;
+    this.seed = w(4) >>> 0;
+    this.gameTimer = w(0xc);
+    this.demoStamp = w(0x50c);
+    for (let i = 0; i < 6; i++) this.ram.w32(this.player + BOX + 4 * i, w(0x510 + 4 * i));
+    this.ram.w32(this.globals + 4 * 69, -1);
+    const cp = (i: number) => w(0x10 + 4 * i);
+    const zone = this.ram.entry(cp(9) >>> 0);
+    if (!zone) return;
+    const crash = Array.from({ length: 9 }, (_, i) => cp(i));
+    this.checkpointRestore({ crash, zone, path: cp(10), progress: cp(11), flag: cp(13), boxes: cp(0x13e) });
+  }
+
+  /**
+   * pad_update (800167A4) while a recording plays: pad 1 is the next record's buttons (records at +0x52C: time stamp,
+   * buttons; the count at +0). The frame's time is the first record's +0x528, then the gap between stamps as frame_end
+   * measures it. Any of Triangle, Circle, X, Square, Select or Start (0x9F0) or the last record ends the recording:
+   * the DEMO sign (g[76]) hears event 0xE00 (it then goes back to the title).
+   */
+  private demoPad(real: number): number {
+    const d = this.demo!;
+    const at = 0x52c + 8 * this.demoRecord;
+    if (this.demoRecord === 0) this.dt = d.getInt32(0x528, true);
+    else {
+      const stamp = d.getInt32(at, true);
+      this.dt = frameTime(stamp - this.demoStamp);
+      this.demoStamp = stamp;
+    }
+    const held = d.getUint32(at + 4, true);
+    this.demoRecord++;
+    if (real & 0x9f0 || this.demoRecord >= d.getInt32(0, true)) {
+      const sign = this.global(76) | 0;
+      this.demoMode = sign ? 3 : 0;
+      if (sign) this.sendEvent(0, sign, 0xe00, 1, this.argBuffer([0]));
+      this.dt = 34;
+    }
+    this.ram.w32(this.globals + 4 * 43, 0x11); // frame_end: g_frameTicks in a demo
+    return held;
   }
 
   /** Crash's position (world units), heading (4096 = a full turn) and state, or null when he is not in the level. */
