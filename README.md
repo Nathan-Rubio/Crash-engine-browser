@@ -92,5 +92,5 @@ decompile cleanly.
 
 ## Next
 
-Demo playback (the title plays recorded demos when left alone; in the engine Crash just stands in them), the thunder
-sound in the storm levels, and the dark levels' own lighting (the engine puts the light at the camera).
+Demo playback (the title plays recorded demos when left alone; in the engine Crash just stands in them) and the thunder
+sound in the storm levels.

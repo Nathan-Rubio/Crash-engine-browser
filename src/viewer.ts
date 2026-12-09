@@ -48,6 +48,7 @@ uniform vec4 uMarked;          // the same for marked vertices
 uniform vec2 uFog;             // start depth, strength per unit of depth
 uniform vec3 uFogColor;
 uniform vec3 uLight;           // dark levels: light position
+uniform float uDark;           // dark levels: ordinary vertices' strength term (0xFFF all dark .. -8000 full light)
 uniform float uWobble[16];
 uniform float uDepthBias;      // objects: world units their polygons sort nearer (the game's ordering-table bias)
 uniform vec2 uDepth;           // the projection's depth terms: clip z = a * depth + b
@@ -84,7 +85,7 @@ void main() {
   if (uEffect == 0x400) {
     vec3 d = abs(position - uLight);
     float distance = d.x + d.y + d.z;
-    float amount = distance * (2.0 - 1.0 / 1024.0) + (marked ? -14000.0 : -8000.0);
+    float amount = distance * (2.0 - 1.0 / 1024.0) + (marked ? -14000.0 : uDark);
     color = mix(color, uFogColor, clamp(amount, 0.0, 4095.0) / 4096.0);
   }
   if ((uEffect & 0x200) != 0) {
@@ -292,7 +293,7 @@ export class Viewer {
     this.pictureProgram = link(PICTURE_VERTEX, PICTURE_FRAGMENT);
     for (const name of [
       "uMatrix", "uModel", "uTextured", "uGroup", "uBlended", "uPages", "uMaterials", "uTemplates", "uTimer", "uEffect", "uPlain",
-      "uMarked", "uFog", "uFogColor", "uLight", "uWobble", "uDepthBias", "uDepth", "uLit", "uNormal", "uLightDirs",
+      "uMarked", "uFog", "uFogColor", "uLight", "uDark", "uWobble", "uDepthBias", "uDepth", "uLit", "uNormal", "uLightDirs",
       "uLightColors", "uAmbient",
     ]) {
       this.uniforms[name] = gl.getUniformLocation(program, name);
@@ -444,7 +445,7 @@ export class Viewer {
         this.fadeShown = fade;
       }
     }
-    this.level?.atmosphere.tick();
+    if (!objects?.vm.paused) this.level?.atmosphere.tick(objects?.vm.darkSource() ?? null);
     if (!objects?.vm.paused) {
       const [step, size] = [this.wobbleStep, this.wobbleSize];
       this.wobble.forEach((v, i) => (this.wobble[i] = v + step > size ? 1 - size : v + step));
@@ -703,7 +704,8 @@ export class Viewer {
     gl.uniform4fv(u.uMarked, light(this.level.atmosphere.marked));
     gl.uniform2fv(u.uFog, zone ? [fogStart(zone, this.level.id, this.level.objects.vm.global(3)), 2 ** zone.fogShift / 4096] : [0, 0]);
     gl.uniform3fv(u.uFogColor, (zone?.fogColor ?? [0, 0, 0]).map((c) => c / 255));
-    gl.uniform3fv(u.uLight, this.focus()); // in the game the light follows Crash or Aku Aku
+    gl.uniform3fv(u.uLight, this.level.atmosphere.dark.light); // Aku Aku, or Crash without him
+    gl.uniform1f(u.uDark, this.level.atmosphere.dark.plain);
     gl.uniform1fv(u.uWobble, this.wobble.map(Math.abs));
     gl.uniform2f(u.uDepth, (FAR + NEAR) / (FAR - NEAR), (-2 * FAR * NEAR) / (FAR - NEAR));
     gl.enable(gl.DEPTH_TEST);
@@ -799,12 +801,14 @@ export class Viewer {
       return base.map((v, i) => s16(Math.min(i < 12 ? 0x7fff : 0x1000, v + d)));
     }
     if (mode === 4) {
-      // the three lights point from the object (800 units below its position) to Crash, weaker with distance
-      const source = this.focus();
+      // the three lights point from the object (800 units below its position) to the dark levels' light source,
+      // weaker with distance and brighter while Aku Aku's light is on (a smaller divisor)
+      const source = this.level!.atmosphere.dark.light;
+      const divisor = Math.max(1, this.level!.atmosphere.dark.divisor);
       const delta = [0, 1, 2].map((a) => source[a] - view.position[a] + (a === 1 ? 800 : 0));
       const distance = Math.max(1, Math.trunc(Math.hypot(...delta)));
       const reach = 6000 - distance;
-      const v = delta.map((d) => (reach < 0 ? 0 : Math.max(-6000, Math.min(6000, Math.trunc(((d / distance) * 256 * reach) / DARK_DIVISOR)))));
+      const v = delta.map((d) => (reach < 0 ? 0 : Math.max(-6000, Math.min(6000, Math.trunc(((d / distance) * 256 * reach) / divisor)))));
       for (let k = 0; k < 3; k++) light.splice(3 * k, 3, ...v);
       light.splice(9, 3, ...new Array(3).fill(Math.trunc(Math.hypot(...v)) >> 5));
     }
@@ -894,7 +898,6 @@ function wobbleParams(level: number): [number, number] {
 const NEAR = 30, FAR = 300000;
 /** model_render (8003460C) sorts a polygon into slot base - (sz0 + sz1 + sz2) / 32: one slot is 32/3 units of depth. */
 const ORDER_SLOT = 32 / 3;
-const DARK_DIVISOR = 2000; // the dark levels' light divisor (DAT_80056470) in its resting state
 
 /** Which world renderer the game would use; same order of checks as game_loop (80012410). */
 function worldEffect({ flags }: Zone): number {

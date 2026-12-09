@@ -640,6 +640,49 @@ export class Collision {
     return under;
   }
 
+  /**
+   * floor_light_probe (80028E3C), the search part of opcode 0x8E subs 2-5: from 25000 above p it goes down through
+   * empty cells of the current zone's neighbours (along -z instead in zones with header flag 1) to the first solid
+   * one; a solid object box holding p, or the highest under its start, can take its place. Returns the cell's raw
+   * value or the object (`obj`), 0 for neither.
+   */
+  lightProbe(self: number, p0: number[], zAxis: boolean): { cell: number; obj: number } {
+    const ram = this.ram;
+    const axis = zAxis ? 2 : 1;
+    const top = p0[1] + 25000;
+    const p = [p0[0], top, p0[2]];
+    const zones = this.host.currentZone ? this.neighbours(this.host.currentZone) : [];
+    let cell = 0;
+    for (let guard = 0; guard < 256; guard++) {
+      const z = zones.find((n) => this.inZone(n, p));
+      if (!z) { cell = 0; break; }
+      const c = ram.r32(z + ITEM1);
+      const [v, box] = this.leafAt(c, ram.u16(c + 0x1c), 0, this.zoneBox(z), p);
+      if (v === 0 || (v & 0x3f0) === 0xb0 || (v & 0xe) === 8) p[axis] = box[axis] - 1;
+      else {
+        p[axis] = box[axis] + box[axis + 3];
+        cell = v;
+        break;
+      }
+    }
+    let best = NONE, under = 0;
+    for (const { box: s, obj: o } of this.host.solids) {
+      if (o === self || ram.r32(o + 0x158) === 0xffff) continue;
+      if (p0[0] < s[0] || p0[0] > s[3]) continue;
+      if (!zAxis) {
+        if (p0[2] < s[2] || p0[2] > s[5]) continue;
+        if (p[1] <= s[4] && s[1] <= p[1]) return { cell, obj: o };
+        if (best < s[4] && s[4] <= top) { best = s[4]; under = o; }
+      } else {
+        if (top < s[1] || top > s[4]) continue;
+        if (p[2] <= s[5] && s[2] <= p[2]) return { cell, obj: o };
+        if (best < s[5] && s[5] <= p0[2]) { best = s[5]; under = o; }
+      }
+    }
+    if (under && (!cell || p[axis] <= best)) return { cell, obj: under };
+    return { cell, obj: 0 };
+  }
+
   /** FUN_8002832C: the leaf holding p (upper half when p >= the middle). */
   private leafAt(c: number, child: number, depth: number, b: number[], p: number[]): [number, number[]] {
     if (child === 0 || child & 1) return [child, b];

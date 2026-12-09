@@ -46,6 +46,8 @@ const RUN = {
   special: [0x190000, 0xaae60, 0xf, 0x19000], effect5: [0x271000, 0xc8000, 0x1e, 0x271000],
   groundSlow: [0x1a0aaa, 0x64000, 0x1e, 0x271000], slideSlow: [0xd0555, 0x64000, 0x1e, 0x9c400],
 };
+/** lighting_preset's brightness for lighting codes 0x30-0x3F, in percent (0x80052CE4). */
+const FLOOR_LIGHT = [2, 16, 30, 44, 58, 72, 86, 100, 112, 124, 136, 148, 160, 172, 184, 196];
 const PLAYING = 0x100; // g[17] (g_gameMode) while the player has control
 
 /** Tables from SCUS_949.00 (see exe.ts); the wall tables are computed when missing. */
@@ -151,6 +153,8 @@ export class Gool {
   // once per 2 s for the first 10 s of every level. One minute of title screen and map is a plausible start.
   private frameCount = 1800;
   private gameTimer = 0;
+  /** Checkpoint restores so far (see DarkSource.restores). */
+  private restores = 0;
   private readonly dt = 34; // milliseconds per 30 Hz frame, as the game measures it
   private seed = 0x1234;
   /** Objects stopped for running away (no animation wait within MAX_STEPS instructions) or an unknown opcode. */
@@ -828,6 +832,7 @@ export class Gool {
     g(4, 0xffff);
     g(5, this.global(5) + 0x100); // tries; Ripper Roo skips his intro once it is set
     g(108, cp.flag ? 0 : this.global(108) + 0x100);
+    this.restores++;
     this.levelReset(false);
   }
 
@@ -859,6 +864,16 @@ export class Gool {
       state: ram.r32(o + STATE),
       grounded: (ram.r32(o + FLAGS) & 1) !== 0,
     };
+  }
+
+  /**
+   * The dark levels' light (world_atmosphere_update, 0x28 / 0x2A): at Aku Aku (g[16]) or else Crash, on while g[54]
+   * is set. Null without either.
+   */
+  darkSource(): { position: number[]; on: number; restores: number } | null {
+    const obj = this.global(16) || this.player;
+    if (!obj) return null;
+    return { position: [0, 1, 2].map((a) => this.ram.r32(obj + POS + 4 * a) / 256), on: this.global(54), restores: this.restores };
   }
 
   /** Live objects, for tests and tools: address, entry name, state, subtype and position (world units). */
@@ -2200,7 +2215,7 @@ export class Gool {
   /**
    * Opcode 0x8E: collision queries (sub = bits 18-20). 0 bounces a point from the object's middle along vector a, 1
    * drops the object's position to the floor below it; both leave the point in vector b and the cell in the result.
-   * The lighting probes (2-6) are not done: they leave the position in vector b and 0 in the result.
+   * 2-5 are the floor light probes (floorLight); 6 relights the object from its entity's code (relightFromEntity).
    */
   private collision(obj: number, w: number): void {
     const ram = this.ram;
@@ -2209,7 +2224,10 @@ export class Gool {
     const va = obj + POS + 12 * ((w >>> 12) & 7);
     const vb = obj + POS + 12 * ((w >>> 15) & 7);
     const sub = (w >>> 18) & 7;
-    if (sub === 6) return;
+    if (sub === 6) {
+      this.relightFromEntity(obj);
+      return;
+    }
     const p = this.vec(obj + POS);
     let out = [0, 0, 0];
     if (sub === 0) {
@@ -2218,9 +2236,104 @@ export class Gool {
       ram.w32(obj + RESULT, this.world.lineTest(obj, p, out));
     } else if (sub === 1) {
       ram.w32(obj + RESULT, this.world.groundBelow(obj, p));
-    } else ram.w32(obj + RESULT, 0);
+    } else this.floorLight(obj, sub === 3 || sub === 5, sub === 3); // the result is left as it was
     if (B !== 0xbe0) this.setVec(this.dst(obj, B), out);
     this.setVec(vb, p);
+  }
+
+  /**
+   * floor_light_probe (80028E3C) for opcode 0x8E subs 3 and 5: the object's parent takes the light of the floor under
+   * the object (relight), sub 3 easing toward it. Crash's shadow does this every frame, which is what darkens him in
+   * the shade and brings his colours back after a death that faded them out. Needs mode 0x4000000 on both.
+   */
+  private floorLight(obj: number, relight: boolean, smooth: boolean): void {
+    const ram = this.ram;
+    const parent = ram.r32(obj + PARENT);
+    if (!relight || !(ram.r32(obj + MODE) & 0x4000000)) return; // subs 2 and 4 only search: nothing is kept
+    if (!parent || !(ram.r32(parent + MODE) & 0x4000000)) return;
+    const zone = ram.r32(obj + ZONE) || this.currentZone;
+    if (!zone) return;
+    const zAxis = (ram.r32(ram.r32(zone + ITEM0) + 0x2fc) & 1) !== 0;
+    const { cell, obj: solid } = this.world.lightProbe(obj, this.vec(obj + POS), zAxis);
+    let code = -1;
+    if (solid) {
+      code = ram.r32(solid + LIGHT_CODE) | 0;
+      if (code < 0) {
+        code = -code;
+        smooth = false;
+      }
+    } else if (cell && (cell & 0x3f0) >> 4 > 0x26) code = (cell & 0x3f0) >> 4;
+    const crash = obj === this.player || parent === this.player;
+    const at = ram.r32(parent + ZONE) || this.currentZone;
+    this.relight(parent, ram.r32(at + ITEM0) + (crash ? 0x348 : 0x318), code, smooth);
+  }
+
+  /** FUN_8002940C, opcode 0x8E sub 6: the object takes the light of its entity's lighting code (crates). */
+  private relightFromEntity(obj: number): void {
+    const ram = this.ram;
+    const entity = ram.r32(obj + ENTITY);
+    const zone = ram.r32(obj + ZONE) || this.currentZone;
+    if (!entity || !zone) return;
+    let code = ((ram.u16(entity + 4) >> 3) & 0x3f0) >> 4;
+    if (code < 0x27) code = -1;
+    const crash = obj === this.player || ram.r32(obj + PARENT) === this.player;
+    this.relight(obj, ram.r32(zone + ITEM0) + (crash ? 0x348 : 0x318), code, false);
+  }
+
+  /**
+   * FUN_80027F50: the object's 24 lights become the zone block at `block` changed by lighting code `code`
+   * (lightingPreset); with `smooth` each entry moves at most 0x15E toward its new value per call. Crash with state
+   * flag 0x20 always gets code 0x37 (unchanged).
+   */
+  private relight(obj: number, block: number, code: number, smooth: boolean): void {
+    const ram = this.ram;
+    if (obj === this.player && ram.r32(obj + STATE_FLAGS) & 0x20) code = 0x37;
+    const want = this.lightingPreset(code, block);
+    for (let i = 0; i < 24; i++) {
+      const at = obj + LIGHT + 2 * i;
+      let v = want[i];
+      if (smooth) {
+        const now = ram.s16(at);
+        if (v - now > 0x15e) v = now + 0x15e;
+        else if (v - now < -0x15e) v = now - 0x15e;
+      }
+      ram.w16(at, v);
+    }
+  }
+
+  /**
+   * lighting_preset (80027BC4): the 24 lights of the zone block at `block` for lighting code `code`. Codes 0x30-0x3F
+   * scale the light directions and the ambient colour by 2-196 % (0x37 = 100 %); 0x28-0x2F are per-level specials
+   * (black where a level has none); anything else, -1 included, leaves the block as it is.
+   */
+  private lightingPreset(code: number, block: number): number[] {
+    const base = Array.from({ length: 24 }, (_, i) => this.ram.s16(block + 2 * i));
+    // FUN_80027A4C: directions (0-8) and ambient colour (9-11) per channel by percent, colours and scales copied
+    const scaled = (r: number, g: number, b: number) => {
+      const f = [r, g, b].map((pct) => Math.trunc((pct << 12) / 100));
+      return base.map((v, i) => (i < 12 ? (Math.trunc((v * f[i % 3]) / 4096) << 16) >> 16 : v));
+    };
+    if (code <= 0x26) return scaled(100, 100, 100);
+    let out = scaled(0, 0, 0);
+    const set = (values: [number, number][]) => {
+      for (const [i, v] of values) out[i] = (v << 16) >> 16;
+    };
+    const level = this.level;
+    if (code === 0x28 && level === 0x13) {
+      out = scaled(100, 100, 100);
+      set([[13, 0x3b0], [14, 0x3b0], [16, 0xf9], [21, 0], [22, 0xff], [23, 0xff], [12, 0], [15, 0], [17, 0xff], [18, 0], [19, 100], [20, 0xff]]);
+    } else if (code === 0x28 && level === 7) {
+      set([[0, 0], [1, 0xde67], [2, 0], [3, 0xf11f], [4, 0xf971], [5, 0xa3d], [6, 0xdeb], [7, 0x1333], [8, 0xfee2], [9, 0], [10, 0xff], [11, 0xff]]);
+      set([[12, 0xc0], [13, 0xff], [14, 0xc0], [15, 0xe0], [16, 400], [17, 0xe0], [18, 0x104], [19, 0xf0], [20, 0xf0], [21, 0xff], [22, 0xff], [23, 0xff]]);
+    } else if (code === 0x28 && level === 3) {
+      set([[0, 0], [1, 0xde67], [2, 0], [3, 0xf11f], [4, 0xf971], [5, 0xa3d], [6, 0xdeb], [7, 0x1333], [8, 0xfee2], [9, 0], [10, 0xff], [11, 0xff]]);
+      set([[12, 0], [13, 0xff], [14, 0], [15, 0x58], [16, 0x27d], [17, 0x5a], [18, 0x11c], [19, 0x80], [20, 0x80], [21, 0xff], [22, 0xff], [23, 0xff]]);
+    } else if ((level === 0x1c || level === 0x1d) && code <= 0x2c) {
+      out = scaled([0x32, 0x4b, 100, 0x7d, 0x96][code - 0x28], 100, 100);
+    }
+    if (code > 0x27 && code < 0x30) return out;
+    const pct = code >= 0x30 && code < 0x40 ? FLOOR_LIGHT[code - 0x30] : 100;
+    return scaled(pct, pct, pct);
   }
 
   // ------------------------------------------------------------------------------------------- physics, paths
@@ -2337,24 +2450,46 @@ export class Gool {
   }
 
   /**
-   * gool_object_effect (8001EB28) without the colours: effects 3, 4 and 5 run out after 0x1C4, 0x3C and 0x25A frames;
-   * 6 and 7 give the pad back after 16 frames (7 also on landing); while effect 4 lasts, enemies touched get 0xA00.
+   * gool_object_effect (8001EB28): effects 3, 4 and 5 run out after 0x1C4, 0x3C and 0x25A frames, and 6 and 7 give the
+   * pad back after 16 frames (7 also on landing); while effect 4 lasts, enemies touched get 0xA00. Effects 2-5 pulse
+   * the light scale (light[21..23]) with the game timer, and an effect running out puts the zone's back; with no effect
+   * Crash takes the zone's scale every frame (mode 0x4000000). Crash gets effect 4 on a respawn: his blink, and what
+   * brings his colours back after a death that faded them out.
    */
   private effect(obj: number): void {
     const ram = this.ram;
-    const effect = ram.r32(obj + EFFECT);
+    let effect = ram.r32(obj + EFFECT);
     const age = (this.frameCount - ram.r32(obj + EFFECT_FRAME)) >>> 0;
+    const scale = (at: number) => {
+      for (let i = 0; i < 3; i++) ram.w16(obj + LIGHT + 0x2a + 2 * i, ram.u16(at + 0x2a + 2 * i));
+    };
+    const zoneScale = () => {
+      ram.w32(obj + EFFECT, (effect = 0));
+      const zone = ram.r32(obj + ZONE) || this.currentZone;
+      scale(ram.r32(zone + ITEM0) + (obj === this.player ? 0x348 : 0x318));
+    };
     if (effect === 6 || effect === 7) {
       if (age < 0x10 && (effect === 6 || !(ram.r32(obj + FLAGS) & 1))) return;
       ram.w32(obj + EFFECT, 0);
       ram.w32(obj + MODE, ram.r32(obj + MODE) | 0x80);
-    } else if ((effect === 3 && age >= 0x1c4) || (effect === 4 && age > 0x3c) || (effect === 5 && age > 0x25a)) {
-      ram.w32(obj + EFFECT, 0);
-    } else if (effect === 4) {
+      return;
+    }
+    if (effect === 1) return;
+    if (effect < 2 || effect > 5) {
+      if (obj === this.player && ram.r32(obj + MODE) & 0x4000000) scale(ram.r32((ram.r32(obj + ZONE) || this.currentZone) + ITEM0) + 0x348);
+      return;
+    }
+    if (effect === 4 && age > 0x3c) zoneScale();
+    if (effect === 3 && age >= 0x1c4) zoneScale();
+    else if (effect === 4) {
       const c = ram.r32(obj + COLLIDER);
       const cat = c ? ram.r32(ram.r32(ram.r32(c + ENTRY) + ITEM0) + 4) : 0;
       if (cat === 0x300) this.sendEvent(obj, c, 0xa00, 1, this.argBuffer([0]));
     }
+    if (effect === 5 && age > 0x25a) zoneScale();
+    const t = this.gameTimer % 4; // the C remainder
+    const v = t * 0x100 < 0x100 ? t * 0x100 + 0x7f : 0x47f - t * 0x100;
+    for (let i = 0; i < 3; i++) ram.w16(obj + LIGHT + 0x2a + 2 * i, v);
   }
 
   /** The player block of gool_object_physics (mode 0x80): the d-pad sets speed and heading, relative to the camera. */

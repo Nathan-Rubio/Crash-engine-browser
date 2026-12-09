@@ -9,6 +9,34 @@ export interface Light {
 
 const random = (n: number) => Math.floor(Math.random() * n);
 
+/** What the dark levels' light needs from the game each frame. */
+export interface DarkSource {
+  /** Where the light is: Aku Aku (g[16]), or Crash without him (world units). */
+  position: number[];
+  /** g[54]: Aku Aku while his light is on (DoctC sets it while its timer runs), else 0. */
+  on: number;
+  /** Checkpoint restores so far: the game starts the light over (all dark) on each, world_atmosphere_update(1). */
+  restores: number;
+}
+
+/** One of the dark light's values sliding towards a target by a step a frame (stopping there). */
+interface Slide {
+  now: number;
+  target: number;
+  step: number;
+}
+
+function slide(s: Slide): void {
+  if (s.now === s.target) return;
+  const next = s.now + s.step;
+  if ((s.now < s.target && s.target <= next) || (s.target < s.now && next <= s.target)) {
+    s.step = 0;
+    s.now = s.target;
+  } else {
+    s.now = next;
+  }
+}
+
 export class Atmosphere {
   /** Applied to ordinary vertices. */
   readonly plain: Light = { color: [0, 0, 0], amount: 0x800 };
@@ -19,6 +47,16 @@ export class Atmosphere {
   private change = 0;
   private flash: number[] | null = null;
   private drift = [165, 90, 100];
+  /**
+   * The dark levels (0x28, 0x2A; world_draw_dark): the light's place, the strength term of ordinary vertices
+   * (80056468: 0xFFF = all dark, -8000 = the full circle; marked vertices always -14000) and the divisor of the
+   * objects' lights (80056470: 2000 dim, 75 bright).
+   */
+  readonly dark = { light: [0, 0, 0], plain: 0xfff, divisor: 2000 };
+  private readonly darkPlain: Slide = { now: 0xfff, target: 0xfff, step: 0 };
+  private readonly darkDivisor: Slide = { now: 2000, target: 2000, step: 0 };
+  private darkWas = 0;
+  private darkRestores = 0;
   private readonly level: number;
   private readonly tables: ExeTables | null;
 
@@ -40,9 +78,13 @@ export class Atmosphere {
     }
   }
 
-  tick(): void {
+  /** One game frame; the game skips it while paused. `source`: the dark levels' light (see DarkSource). */
+  tick(source: DarkSource | null = null): void {
     const flicker = this.tables?.flicker;
     switch (this.level) {
+      case 0x28: case 0x2a:
+        if (source) this.darkTick(source);
+        break;
       case 0x03: case 0x06: case 0x07: case 0x37:
         if (flicker) this.marked.amount = flicker[this.step++ % flicker.length];
         break;
@@ -78,6 +120,34 @@ export class Atmosphere {
         this.step = (this.step + 1) % 4;
         break;
     }
+  }
+
+  /**
+   * The light follows its source; when Aku Aku's light comes on the circle opens (500 a frame) and objects brighten,
+   * when it goes out both ease back (100 and 20 a frame).
+   */
+  private darkTick({ position, on, restores }: DarkSource): void {
+    this.dark.light = [...position];
+    if (restores !== this.darkRestores) {
+      this.darkRestores = restores;
+      Object.assign(this.darkPlain, { now: 0xfff, target: 0xfff, step: 0 });
+      Object.assign(this.darkDivisor, { now: 2000, target: 2000, step: 0 });
+      this.darkWas = 0;
+    }
+    if (!on) {
+      if (this.darkWas) {
+        Object.assign(this.darkPlain, { target: 0xfff, step: 100 });
+        Object.assign(this.darkDivisor, { target: 2000, step: 20 });
+      }
+    } else if (on !== this.darkWas) {
+      Object.assign(this.darkPlain, { target: -8000, step: -500 });
+      Object.assign(this.darkDivisor, { target: 75, step: -75 });
+    }
+    slide(this.darkPlain);
+    slide(this.darkDivisor);
+    this.dark.plain = this.darkPlain.now;
+    this.dark.divisor = this.darkDivisor.now;
+    this.darkWas = on;
   }
 
   private lightning(): void {
