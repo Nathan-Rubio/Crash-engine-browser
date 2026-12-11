@@ -36,6 +36,20 @@ screens X confirms, Triangle (I) goes back and Circle (L) asks for a password.
 
 The Scripts tab shows the level's GOOL scripts decompiled into readable pseudo-code, one object type at a time.
 
+## The game page (for players)
+
+`play.html` (open `/play.html` on the dev server) is just the game, for people who don't need the tools: the window is
+the screen, it starts at the boot screens like a console, and only the game camera is used. On the first visit it asks
+for a disc image of the player's own copy (North American Crash Bandicoot, SCUS-94900, as a `.bin` or `.iso`), reads
+the 89 files the engine needs out of it (about 220 MB) and keeps them in the browser (IndexedDB), so later visits start
+at once. Esc or the corner button opens a menu: controls, full screen, volume, the memory card (load or download a card
+file) and "Forget the game files". The game stands still while the menu is open.
+
+**Publishing it:** `.github/workflows/pages.yml` builds the site on every push to `main` and publishes it on GitHub
+Pages, with the game page as the front page and the developer page at `dev.html`. Only the engine's code is published.
+To turn it on: in the repository's Settings → Pages, set Source to "GitHub Actions" (GitHub Pages is free for public
+repositories). The game is then at `https://<user>.github.io/<repository>/`.
+
 ## GOOL decompiler
 
     node tools/decompile.ts <extracted folder> [level ids] [--out dir] [--entry Name] [--print]
@@ -76,7 +90,11 @@ decompile cleanly.
 | `src/viewer.ts` | WebGL2 drawing (palettes, blending, texture animation, fog and light done like the PS1), the game, orbit and fly cameras, keyboard and gamepad input |
 | `src/texture.ts` | texture pages: raw preview |
 | `src/levels.ts` | level ID to name table |
-| `src/main.ts` | the page: folder picker, level list, level summary, Scripts tab |
+| `src/main.ts` | the developer page: folder picker, level list, level summary, Scripts tab |
+| `src/play.ts`, `play.html`, `src/play.css` | the game page: disc image import, Play screen, menu |
+| `src/session.ts` | what both pages share: starting a level in the viewer, memory card slot 1 in the browser's storage |
+| `src/disc.ts` | reads files out of a disc image (raw 2352-byte `.bin` or 2048-byte `.iso`, ISO 9660) and checks it is SCUS-94900 |
+| `src/gamefiles.ts` | the game page's copy of the game files in IndexedDB |
 | `src/audio/spu.ts` | software SPU: VAG ADPCM voices, ADSR envelopes, Gaussian interpolation, reverb, 44100 Hz mix |
 | `src/audio/music.ts` | level music: VAB instruments, SEP sequences, a libsnd-style sequencer |
 | `src/audio/sound.ts` | the game's sound code: GOOL 0x8C / 0x8D sound effect voices, pan, fades, music per zone |
@@ -88,9 +106,18 @@ decompile cleanly.
 | `test/touch.ts` | Crash against crates (landing, spinning) and fruit in every level: `node test/touch.ts <extracted folder> [level ids]` |
 | `test/player.ts` | plays Crash in every level (jump, run, spin) with a scripted pad: `node test/player.ts <extracted folder> [level ids]` |
 | `test/memcard.ts` | saves to a blank card (or a copy of one given) through the game's save screen, then loads it back from the title menu: `node test/memcard.ts <extracted folder> [card image]` |
+| `test/disc.ts` | reads a disc image and compares the files the engine needs with an extracted folder: `node test/disc.ts <disc image> <extracted folder>` |
 | `test/sound.ts` | plays every level with sound and reports music and effects: `node test/sound.ts <extracted folder> [level ids] [--wav <level>]` |
 
-## Next
+## Known differences
 
-Nothing from the plan is left. One known small difference: in the title demos the game camera's position can be a few
-units off the real game's on a few frames (Crash and the objects match on every frame).
+Small differences from the real game, to fix if they turn out to matter in play:
+
+- In the title demos, the game camera's position can be a few units off the real game's on a few frames (Crash and the
+  objects match on every frame). Not seen outside the demos yet.
+- Levels 26 and 2D play no music; not yet checked whether the real game plays any there. (04 is a leftover test level
+  with no sound at all.)
+- The world is drawn with a depth buffer, not in the game's own polygon order (SLST), so overlapping see-through or
+  coplanar world pieces can be drawn in a different order. The draw-order work is parked in a git stash.
+- Only the seven title demos have been checked frame by frame against the real game; other levels, bosses and the
+  ending have only been played.

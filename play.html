@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Crash Bandicoot in the browser</title>
+    <link rel="stylesheet" href="/src/play.css" />
+  </head>
+  <body>
+    <canvas id="view" aria-label="Game"></canvas>
+
+    <section id="setup" class="overlay" hidden>
+      <div class="card">
+        <h1>Crash Bandicoot in the browser</h1>
+        <p>
+          This page runs the game with a fan-made engine. The game itself is not included: open a disc image of your own
+          copy of <strong>Crash Bandicoot</strong> (North America, SCUS-94900), as a <code>.bin</code> or
+          <code>.iso</code> file.
+        </p>
+        <p>The page reads the files it needs out of the image once and keeps them in this browser. Nothing is uploaded.</p>
+        <p><button id="pick" class="primary" type="button">Open disc image…</button></p>
+        <input id="disc" type="file" accept=".bin,.iso,.img,.cue" multiple hidden />
+        <progress id="progress" max="1" value="0" hidden></progress>
+        <p id="setupStatus" role="status"></p>
+        <p class="small">Fan project, not affiliated with Sony Interactive Entertainment or Naughty Dog.</p>
+      </div>
+    </section>
+
+    <section id="ready" class="overlay" hidden>
+      <div class="card">
+        <h1>Crash Bandicoot</h1>
+        <p><button id="start" class="primary" type="button">Play</button></p>
+        <p class="small">Esc opens the menu (controls, full screen, sound, memory card).</p>
+      </div>
+    </section>
+
+    <p id="loading" hidden>Loading…</p>
+
+    <button id="menuButton" type="button" aria-label="Menu" title="Menu (Esc)">☰</button>
+
+    <section id="menu" class="overlay" hidden>
+      <div class="card">
+        <h2>Menu</h2>
+        <p class="row"><button id="resume" class="primary" type="button">Resume</button></p>
+        <p class="row"><button id="fullscreen" type="button">Full screen</button></p>
+        <p class="row">
+          <label>Volume <input id="volume" type="range" min="0" max="100" value="100" /></label>
+        </p>
+        <details>
+          <summary>Controls</summary>
+          <table>
+            <tr><th>PlayStation</th><th>Keyboard</th><th>Gamepad</th></tr>
+            <tr><td>D-pad</td><td>Arrows or W A S D</td><td>D-pad or left stick</td></tr>
+            <tr><td>✕ jump, confirm</td><td>Space or K</td><td>A / ✕ (bottom)</td></tr>
+            <tr><td>□ spin</td><td>J or left Shift</td><td>X / □ (left)</td></tr>
+            <tr><td>○</td><td>L</td><td>B / ○ (right)</td></tr>
+            <tr><td>△ back</td><td>I</td><td>Y / △ (top)</td></tr>
+            <tr><td>Start pause</td><td>Enter</td><td>Start / Options</td></tr>
+            <tr><td>Select (map, on the pause screen)</td><td>Backspace</td><td>Back / Share</td></tr>
+            <tr><td>L1 / R1</td><td>Q / E</td><td>LB / RB</td></tr>
+          </table>
+        </details>
+        <details>
+          <summary>Memory card</summary>
+          <p>
+            Saves go on a memory card kept in this browser. You can put in a card file from an emulator (DuckStation
+            <code>.mcd</code>, for instance) or download this one.
+          </p>
+          <p class="row">
+            <button id="cardLoad" type="button">Load card file…</button>
+            <button id="cardSave" type="button">Download card file</button>
+          </p>
+          <input id="cardFile" type="file" accept=".mcd,.mcr,.mc,.srm,.bin" hidden />
+        </details>
+        <details>
+          <summary>Game files</summary>
+          <p>The files read from your disc image are kept in this browser so the game starts at once next time.</p>
+          <p class="row"><button id="forget" type="button">Forget the game files</button></p>
+        </details>
+        <p id="menuStatus" role="status"></p>
+      </div>
+    </section>
+
+    <script type="module" src="/src/play.ts"></script>
+  </body>
+</html>

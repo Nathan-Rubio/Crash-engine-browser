@@ -235,6 +235,10 @@ export class Viewer {
   speed = 3000; // world units per second
   /** Game and orbit: the pad drives Crash and the camera follows him. Free (or no Crash): the free-fly camera. */
   cameraMode: CameraMode = "game";
+  /** The game page: only the game camera (C does nothing). */
+  lockCamera = false;
+  /** The game stands still (the game page's menu is open): no frames run, the picture stays. */
+  frozen = false;
   distance = 2400; // orbit camera distance from Crash (world units)
 
   private readonly canvas: HTMLCanvasElement;
@@ -486,7 +490,7 @@ export class Viewer {
     c.tabIndex = 0;
     c.addEventListener("keydown", (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.code === "Tab") return;
-      if (e.code === "KeyC" && !e.repeat) {
+      if (e.code === "KeyC" && !e.repeat && !this.lockCamera) {
         this.setCameraMode(CAMERA_MODES[(CAMERA_MODES.indexOf(this.cameraMode) + 1) % CAMERA_MODES.length]);
       }
       this.keys.add(e.code);
@@ -653,9 +657,11 @@ export class Viewer {
     requestAnimationFrame(this.frame);
     const seconds = Math.min(0.1, (time - this.lastTime) / 1000);
     this.lastTime = time;
-    this.move(seconds);
-    for (this.pending += seconds; this.pending >= FRAME; this.pending -= FRAME) this.tick();
-    this.follow(seconds);
+    if (!this.frozen) {
+      this.move(seconds);
+      for (this.pending += seconds; this.pending >= FRAME; this.pending -= FRAME) this.tick();
+      this.follow(seconds);
+    }
     if (this.canvas.clientWidth && this.canvas.clientHeight) this.render();
   };
 

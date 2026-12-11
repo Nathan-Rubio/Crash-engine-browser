@@ -1,19 +1,15 @@
 import { AudioOutput } from "./audio/output.ts";
 import { decompileLevel, type Decompiled, type GoolSource } from "./gool/decompile.ts";
 import { LEVEL_NAMES } from "./levels.ts";
-import { Atmosphere } from "./atmosphere.ts";
 import { readExe, type ExeTables } from "./exe.ts";
-import { buildMesh, STRIDE } from "./mesh.ts";
-import { CARD_SIZE, CardDriver, CardImage } from "./memcard.ts";
-import { entryCount, goolMap, loadingBanner, projection, startPath, startZone } from "./nsd.ts";
-import { modelFrame, objectSprites, screenSprites, spriteWorlds } from "./objects.ts";
-import { entryEid, entryName, loadNsf, NULL_EID, TYPES, type Nsf } from "./nsf.ts";
-import { decodePicture } from "./screens.ts";
+import { CardDriver } from "./memcard.ts";
+import { entryCount, goolMap, loadingBanner } from "./nsd.ts";
+import { entryName, loadNsf, NULL_EID, TYPES, type Nsf } from "./nsf.ts";
+import { downloadCard, insertCard, startLevel, storedCard } from "./session.ts";
 import { pagePreview } from "./texture.ts";
 import { type CameraMode, Viewer } from "./viewer.ts";
-import { computedTrig, Gool } from "./vm.ts";
-import { decodeWgeo, withNodes, type World } from "./wgeo.ts";
-import { decodeZone, type CameraPoint } from "./zones.ts";
+import { Gool } from "./vm.ts";
+import { type CameraPoint } from "./zones.ts";
 
 interface LevelFiles {
   id: number;
@@ -45,35 +41,6 @@ let exeTables: ExeTables | null = null;
 /** Sound effects and music; the browser lets them start at the first click or key press. */
 const audio = new AudioOutput();
 
-/**
- * Memory card slot 1: a raw 128 KB card image (DuckStation's .mcd format) kept in the browser's storage, so saves stay
- * between visits. The driver lives as long as the page, like the game's, which allocates it at boot.
- */
-const CARD_KEY = "nsf-engine.memcard";
-function storedCard(): CardImage {
-  try {
-    const text = localStorage.getItem(CARD_KEY);
-    if (text) {
-      const raw = atob(text);
-      if (raw.length === CARD_SIZE) return keep(new CardImage(Uint8Array.from(raw, (c) => c.charCodeAt(0))));
-    }
-  } catch {
-    // no storage (private window) or a broken entry: start with a blank card
-  }
-  return keep(new CardImage());
-}
-function keep(image: CardImage): CardImage {
-  image.onChange = () => {
-    let raw = "";
-    for (let i = 0; i < image.data.length; i += 0x8000) raw += String.fromCharCode(...image.data.subarray(i, i + 0x8000));
-    try {
-      localStorage.setItem(CARD_KEY, btoa(raw));
-    } catch {
-      // storage full or unavailable: the card lasts until the page closes
-    }
-  };
-  return image;
-}
 const memoryCard = new CardDriver(storedCard());
 
 const hex = (n: number) => n.toString(16).toUpperCase().padStart(2, "0");
@@ -102,62 +69,18 @@ function drawImage(image: ImageData): HTMLCanvasElement {
 
 /** Builds the 3D view of a level and returns a line about it for the status bar. */
 function showWorld(id: number, nsf: Nsf, nsd: Uint8Array, carried: Int32Array | null): string {
-  const all = [...nsf.entries.values()];
-  const worlds = new Map(all.filter((e) => e.type === 3).map((e) => [e.eid, decodeWgeo(e.items)]));
-  const zones = new Map(all.filter((e) => e.type === 7).map((e) => [e.eid, decodeZone(e.items)]));
-  const firstZone = zones.get(startZone(nsd) ?? -1) ?? zones.values().next().value;
-
-  const layers = new Map([...nsf.textures.keys()].map((eid, i) => [eid, i]));
-  const build = (list: World[]) => buildMesh(list, layers, exeTables !== null);
-  const world = build([...worlds.values()].filter((w) => !w.sky));
-  const skies = new Map([...worlds].filter(([, w]) => w.sky).map(([eid, w]) => [eid, build([w])]));
-  const solid = [...worlds].filter(([, w]) => !w.sky);
-  const worldParts =
-    id === 0x19 ? (reached: (node: number) => boolean) => new Map(solid.map(([eid, w]) => [eid, build([withNodes(w, reached)])])) : undefined;
-  const vm = new Gool(nsf, id, goolMap(nsd), [...zones.keys()], startZone(nsd), exeTables ?? computedTrig(), startPath(nsd), carried);
-  running = vm;
-  vm.card = memoryCard;
-  audio.sound.start(nsf, id, vm);
-  vm.sound = audio.sound;
-  const atmosphere = new Atmosphere(id, exeTables);
-  atmosphere.onThunder = (t) => audio.sound.thunder(entryEid(t.name), t.pitch, t.delay, t.volume);
-  const spawned = vm.spawnEntities();
   if (!viewer) {
     viewer = new Viewer($<HTMLCanvasElement>("view"));
     viewer.onModeChange = showMode;
     viewer.onLevelRequest = levelRequest;
   }
-  viewer.load({
-    id,
-    world,
-    skies,
-    zones: [...zones.values()],
-    zonesByEid: zones,
-    worldParts,
-    projection: projection(nsd),
-    objects: {
-      vm,
-      model: (eid, frame) => {
-        const model = modelFrame(nsf, eid, frame);
-        return model ? build([model]) : null;
-      },
-      sprites: (views, right, up) => build(spriteWorlds(objectSprites(vm, views, true), right, up)),
-      hud: (views) => build(spriteWorlds(screenSprites(vm, views), [1, 0, 0], [0, 1, 0])),
-    },
-    picture: (eid) => decodePicture(nsf, eid),
-    pages: [...nsf.textures.values()],
-    uvTemplates: exeTables?.uvTemplates ?? null,
-    atmosphere,
-  });
-  start = firstZone?.paths.find((p) => p.length)?.[0] ?? null;
-  if (start) viewer.moveTo(start);
+  const r = startLevel(viewer, id, nsf, nsd, carried, exeTables, audio, memoryCard);
+  running = r.vm;
+  start = r.start;
   showMode();
-
-  const meshes = [world, ...skies.values()];
-  const polys = meshes.reduce((n, m) => n + m.data.byteLength, 0) / (3 * STRIDE);
-  const problems = meshes.reduce((n, m) => n + m.problems, 0);
+  const vm = r.vm;
   const who = vm.screens ? ", title screens (Enter = Start, Space = X)" : vm.crash() ? "" : ", no Crash in this level";
-  return `${polys} polygons, ${spawned} objects running their scripts${who}` + (problems ? `, ${problems} with problems` : "") +
+  return `${r.polygons} polygons, ${r.spawned} objects running their scripts${who}` + (r.problems ? `, ${r.problems} with problems` : "") +
     (exeTables ? "" : ", no textures (SCUS_949.00 not in the selection)");
 }
 
@@ -280,23 +203,16 @@ $<HTMLInputElement>("cardFile").addEventListener("change", async (e) => {
   if (!file) return;
   const data = await bytes(file);
   input.value = "";
-  if (data.length !== CARD_SIZE) {
-    status.textContent = `${file.name} is not a memory card image: a raw PS1 card is ${CARD_SIZE} bytes (DuckStation's .mcd, .mcr).`;
+  const problem = insertCard(memoryCard, data);
+  if (problem) {
+    status.textContent = `${file.name} is ${problem}.`;
     return;
   }
-  const image = keep(new CardImage(data));
-  image.onChange?.();
-  memoryCard.insert(image);
+  const image = memoryCard.card;
   const saves = image.files().filter((f) => f.name.startsWith("BASCUS-94900")).length;
   status.textContent = `Memory card: ${file.name} is in slot 1 (${image.files().length} files, ${saves} Crash Bandicoot saves).`;
 });
-$("cardSave").addEventListener("click", () => {
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([memoryCard.card.data.slice()], { type: "application/octet-stream" }));
-  link.download = "nsf-engine-card.mcd";
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-});
+$("cardSave").addEventListener("click", () => downloadCard(memoryCard, "nsf-engine-card.mcd"));
 
 type Tab = "tab3d" | "tabEntries" | "tabScripts";
 function showTab(id: Tab): void {

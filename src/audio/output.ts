@@ -24,26 +24,48 @@ export class AudioOutput {
     for (const type of ["pointerdown", "keydown"]) window.addEventListener(type, begin, { capture: true });
   }
 
+  private level = 1;
+  private held = false;
+
   /** Sound on or off. */
   set enabled(on: boolean) {
     this.muted = !on;
-    if (this.gain) this.gain.gain.value = on ? 1 : 0;
+    this.applyGain();
+  }
+
+  /** Overall volume, 0 - 1. */
+  set volume(v: number) {
+    this.level = Math.max(0, Math.min(1, v));
+    this.applyGain();
+  }
+
+  /** Holds the sound where it is (the game page's menu), or lets it go on. */
+  set paused(on: boolean) {
+    this.held = on;
+    if (!this.context) return;
+    if (on) void this.context.suspend();
+    else void this.context.resume();
+  }
+
+  private applyGain(): void {
+    if (this.gain) this.gain.gain.value = this.muted ? 0 : this.level;
   }
 
   /** Creates (or resumes) the audio context; call it from a user gesture. */
   start(): Promise<void> {
     if (this.context) {
-      if (this.context.state === "suspended") void this.context.resume();
+      if (this.context.state === "suspended" && !this.held) void this.context.resume();
       return this.starting ?? Promise.resolve();
     }
     const context = new AudioContext({ sampleRate: 44100 });
     this.context = context;
+    if (this.held) void context.suspend();
     this.starting = (async () => {
       try {
         await context.audioWorklet.addModule(workletUrl);
         const node = new AudioWorkletNode(context, "spu", { numberOfInputs: 0, outputChannelCount: [2] });
         const gain = context.createGain();
-        gain.gain.value = this.muted ? 0 : 1;
+        gain.gain.value = this.muted ? 0 : this.level;
         node.connect(gain).connect(context.destination);
         node.port.onmessage = (e: MessageEvent<AudioStatus>) => this.sound.status(e.data);
         this.node = node;
