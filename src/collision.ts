@@ -78,8 +78,8 @@ export class Collision {
   private readonly host: CollisionHost;
   // g_collisionCache: leaves of the zones around the last query, reused while queries stay inside its box
   private leaves: Leaf[] = [];
+  private entries = 0; // cache entries used, the zone headers included
   private readonly cacheBox = [0, 0, 0, 0, 0, 0];
-  private cacheZone = 0;
   private cached = false;
   private readonly wallMap = new Uint32Array(32);
   private readonly visited = new Uint32Array(128);
@@ -156,12 +156,13 @@ export class Collision {
     box[0] = p[0] - 0x12c00; box[1] = p[1] - 0x10b80; box[2] = p[2] - 0x12c00;
     box[3] = p[0] + 0x12c00; box[4] = p[1] + 0x3a480; box[5] = p[2] + 0x12c00;
     this.leaves = [];
+    this.entries = 0;
     this.cached = true;
-    this.cacheZone = zone;
     for (const z of this.neighbours(zone)) {
       const b = this.zoneBox(z);
       if (b[0] < box[3] && b[1] < box[4] && b[2] < box[5] && box[0] <= b[0] + b[3] && box[1] <= b[1] + b[4] && box[2] <= b[2] + b[5]) {
         const c = this.ram.r32(z + ITEM1);
+        this.entries += 2; // each zone's sizes and depths go first, in two entries
         this.collect(c, this.ram.u16(c + 0x1c), 0, b);
       }
     }
@@ -172,8 +173,13 @@ export class Collision {
     if (!(b[0] <= box[3] && b[1] <= box[4] && b[2] <= box[5] && box[0] <= b[0] + b[3] && box[1] <= b[1] + b[4] && box[2] <= b[2] + b[5])) return;
     if (child === 0) return;
     if (child & 1) {
-      if (this.leaves.length < 0x1000) {
-        this.leaves.push({ v: child & 0x3ffe, x0: b[0], y0: b[1], z0: b[2], x1: b[0] + b[3], y1: b[1] + b[4], z1: b[2] + b[5] });
+      // FUN_80037D50 keeps 0x200 eight-byte entries, and a leaf's corner only as its offset from the cache box in
+      // steps of 16, in a signed 16-bit field (srl 4 when stored, sll 16 / sra 12 when read): the corner rounds down,
+      // a corner more than 0x80000 away wraps around, and the size stays exact
+      if (this.entries < 0x200) {
+        this.entries++;
+        const [x0, y0, z0] = [0, 1, 2].map((a) => box[a] + ((((b[a] - box[a]) >> 4) << 16) >> 12));
+        this.leaves.push({ v: child & 0x3ffe, x0, y0, z0, x1: x0 + b[3], y1: y0 + b[4], z1: z0 + b[5] });
       }
       return;
     }
@@ -196,11 +202,20 @@ export class Collision {
     }
   }
 
+  /**
+   * move_with_collision(0, 0, 0), from FUN_800262dc (level start, checkpoint restore): forgets the stuck move and the
+   * leaf cache, the only times the cache empties (a zone change keeps it until the box test fails).
+   */
+  reset(): void {
+    this.stuck = false;
+    this.cached = false;
+  }
+
   /** Makes sure the cache covers the object box at p (collision_floor_step's test). */
   private ensure(p: number[], zone: number): void {
     const box = this.cacheBox;
     const inside =
-      this.cached && this.cacheZone === zone &&
+      this.cached &&
       box[0] <= p[0] - HALF_WIDTH && box[1] <= p[1] && box[2] <= p[2] - HALF_WIDTH &&
       p[0] + HALF_WIDTH < box[3] && p[1] + HEIGHT < box[4] && p[2] + HALF_WIDTH < box[5];
     if (!inside) this.refill(p, zone);
@@ -299,8 +314,7 @@ export class Collision {
     const b = [0, 1, 2, 3, 4, 5].map((i) => (i === 1 || i === 4 ? cur[1] : cur[i % 3]) + ram.r32(obj + BOX + 4 * i));
     const wide = [b[0] - 0x6400, b[1], b[2] - 0x6400, b[3] + 0x6400, b[4], b[5] + 0x6400];
     const cell = (v: number) => Math.trunc(imul(v, 4) / 0x2000);
-    for (let i = solids.length - 1; i >= 0; i--) {
-      const { box: s, obj: o } = solids[i];
+    for (const { box: s, obj: o } of solids) { // first to last (the count runs down, the pointer up)
       if (o === collider && normal && b[1] >= s[4]) continue; // standing on it
       if (!boxesTouch(wide, s)) continue;
       const inset = ram.r32(o + INSET);
@@ -397,6 +411,14 @@ export class Collision {
     const highest = solid === NONE ? objY : objY + this.stepHeight + extra;
     const y = highest < floor + 1 ? objY : floor + 1;
     cand[1] = y;
+    // the cache is tested again for the narrow box (x and z +-0x640) at the new height, and refilled around cand if
+    // that box leaves it
+    const box = this.cacheBox;
+    const inside =
+      this.cached &&
+      box[0] <= cand[0] - 0x640 && box[1] <= y && box[2] <= cand[2] - 0x640 &&
+      cand[0] + 0x640 < box[3] && y + HEIGHT < box[4] && cand[2] + 0x640 < box[5];
+    if (!inside) this.refill(cand, this.zoneOf(obj));
     if (vy < 0) {
       ram.w32(obj + LANDING_VEL, vy);
       ram.w32(obj + VEL + 4, 0);

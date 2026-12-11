@@ -87,6 +87,16 @@ export class Camera {
   private readonly ram: Ram;
   private readonly host: CameraHost;
 
+  /** camera_follow_player's state, in the order of its globals 0x800564A4-B8 (the game keeps it across levels). */
+  followState(): number[] {
+    return [this.ahead, this.distance, this.aheadFlip, this.panFlip, this.height, this.pan];
+  }
+
+  setFollowState(s: number[]): void {
+    if (s.length < 6) return;
+    [this.ahead, this.distance, this.aheadFlip, this.panFlip, this.height, this.pan] = s;
+  }
+
   constructor(ram: Ram, host: CameraHost) {
     this.ram = ram;
     this.host = host;

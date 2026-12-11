@@ -171,6 +171,7 @@ export class Gool {
    */
   private demoMode = 0;
   private demoPending = false;
+  private crashUpdated = false; // Crash has had a frame (g_player was set at the top of this one)
   /** The recording (PBAK item): see demoStart. */
   private demo: DataView | null = null;
   /** The next pad record (DAT_800566A8) and the last frame's time stamp (g_curFrame +0x7C). */
@@ -226,7 +227,7 @@ export class Gool {
     const g = (n: number, v: number) => ram.w32(this.globals + 4 * n, v);
     if (carried) {
       // the globals live on from the level before (lives, fruit, progress, the map's place); object pointers do not
-      carried.forEach((v, n) => g(n, v >= BASE && v < BASE + (16 << 20) ? 0 : v));
+      carried.subarray(0, 256).forEach((v, n) => g(n, v >= BASE && v < BASE + (16 << 20) ? 0 : v));
       g(0, level << 8);
       // game_loop, on the way to the title level: tries, the checkpoint count and saved items are forgotten
       if (level === 0x19) for (const [n, v] of [[5, 0], [108, 0], [27, 0], [28, 0], [29, 0], [69, -1]]) g(n, v);
@@ -274,7 +275,8 @@ export class Gool {
     this.camera = new Camera(ram, {
       level,
       player: () => (this.crashAlive ? this.player : 0),
-      padHeld: () => this.padHeld,
+      // camera_update runs before pad_update (in Crash's update), so the camera sees last frame's buttons
+      padHeld: () => this.padPrevHeld,
       frameCount: () => this.frameCount,
       global: (n) => ram.r32(this.globals + 4 * n),
       setGlobal: (n, v) => ram.w32(this.globals + 4 * n, v),
@@ -287,6 +289,9 @@ export class Gool {
       localPoint: (point, origin, r) => this.localPoint(point, origin, r, null),
       modelVertex: (obj, index) => this.modelVertex(obj, index),
     });
+    // camera_follow_player's offsets (0x800564A4-B8) are never reset when a level loads: they carry on from the level
+    // before, after the 256 globals
+    if (carried && carried.length > 256) this.camera.setFollowState(Array.from(carried.subarray(256)));
     if (this.currentZone) this.camera.start(this.currentZone, startPath);
     if ((this.global(17) | 0) === 0x600) this.demoPick();
     // level_init_objects (80011DD0): the HUD in list 1 — lives (g[7]), fruit (g[6]) and bonus tokens (g[14]); the map
@@ -578,13 +583,19 @@ export class Gool {
     const ram = this.ram;
     this.eye = [...camera];
     this.view = view;
-    // game_loop: a recording waiting to start begins once Crash exists
-    if (this.demoPending && this.crashAlive && this.nextLevel === -1) this.demoStart();
+    // game_loop: a recording waiting to start begins once g_player is set at the top of the loop. Crash is spawned
+    // later in the loop (zone_spawn_pending_entities), so he has one ordinary frame first: his init spawns Aku Aku
+    // and enters warp_in, and then checkpoint_restore's event 0x1300 reaches them both
+    if (this.demoPending && this.crashAlive && this.crashUpdated && this.nextLevel === -1) this.demoStart();
     // pad_update: up cancels down, left cancels right; "pressed" leaves out L3/R3 (0x600)
     let held = buttons;
     if (held & PAD.UP) held &= ~PAD.DOWN;
     if (held & PAD.LEFT) held &= ~PAD.RIGHT;
-    if (this.demoMode === 2) held = this.demoPad(held);
+    if (this.demoMode === 2) {
+      held = this.demoPad(held);
+      // gool_update_all: g_frameCount = the frame's clock / 0x22, and a recording's clock is its time stamps
+      this.frameCount = Math.floor((this.demoStamp >>> 0) / 0x22);
+    }
     else if (this.demoMode === 3) held = 0;
     this.padPrevHeld = this.padHeld;
     this.padPrevPressed = this.padPressed;
@@ -609,8 +620,13 @@ export class Gool {
     // objects live in the zones around the game camera (camera_update, before the objects), or the viewer's camera
     // before Crash exists
     if (!this.zoneReady) this.enterZone(this.currentZone);
+    // game_loop: zone_spawn_pending_entities runs before camera_update, so zones the camera enters this frame spawn
+    // their objects next frame
+    this.spawnPending();
     if (this.crashAlive && this.camera.path) {
       if (!this.paused) this.camera.update();
+      // g[37..39]: camera_update leaves the game camera's position there for the scripts, whatever the view
+      for (let a = 0; a < 3; a++) ram.w32(this.globals + 4 * (37 + a), this.camera.position[a] | 0);
       // a recording steers by the game camera's yaw of this frame (g[15] after camera_update), whatever the view
       if (this.demoMode === 2 && !this.specialView()) {
         this.cameraYaw = this.camera.rotation[1] & 0xfff;
@@ -620,11 +636,11 @@ export class Gool {
       const at = this.crashAlive ? ram.r32(this.player + ZONE) : this.zoneHolding(camera.map((v) => Math.round(v * 256)));
       if (at) this.enterZone(at);
     }
-    this.spawnPending();
     // gool_update_all (8001D5EC)
     this.solids.length = 0;
     this.drawMask = this.global(9);
     for (let i = 0; i < 8; i++) this.listForeach(this.lists[i], (o) => this.objectUpdate(o, !this.paused));
+    this.crashUpdated = this.crashAlive;
     this.screens?.render();
     if (this.nextLevel !== -1) this.broadcastAll(0x2900); // the level is about to close
     if (!this.paused && this.drawMask & 0x1000) this.gameTimer++;
@@ -886,6 +902,7 @@ export class Gool {
     if (![5, 0xe, 0x14, 0x16, 0x17, 0x22, 0x2e, 0x28, 0x2a].includes(this.level)) g(8, 0);
     g(67, 1); g(62, 0); g(65, 0); g(66, 0); g(74, 0);
     if (this.demoMode !== 2) g(76, 0); // the demo's DEMO sign stays
+    this.world.reset(); // move_with_collision(0, 0, 0)
     g(107, 0x20);
     if ((this.global(17) | 0) !== 0x600) g(106, 0x120);
   }
@@ -1099,9 +1116,9 @@ export class Gool {
     return this.ram.r32(id + TAG) === 1;
   }
 
-  /** All 256 globals, to carry into the next level. */
+  /** All 256 globals, then the camera's follow offsets, to carry into the next level. */
   globalWords(): Int32Array {
-    return Int32Array.from({ length: 256 }, (_, n) => this.global(n));
+    return Int32Array.from([...Array.from({ length: 256 }, (_, n) => this.global(n)), ...this.camera.followState()]);
   }
 
   /** g[n], the game's globals. */
@@ -1517,6 +1534,9 @@ export class Gool {
     if (state === 0xff) return OK;
     let mask = ram.r32(target + STATE_MASK);
     if (event === 0x1800 || event === 0x1900 || event === 0x2500) mask &= ~2;
+    // Crash blinking (effect 2, 3 or 4: after a hit Aku Aku took, or a respawn) also refuses states with 0x1002
+    const effect = ram.r32(target + EFFECT);
+    if (target === this.player && effect >= 2 && effect <= 4) mask |= 0x1002;
     if (!(mask & ram.r32(ram.r32(entry + ITEM4) + 16 * state))) {
       ram.w32(target + LAST_EVENT, event);
       if (event === 0x1800 || event === 0x1900) ram.w32(target + FLAGS, ram.r32(target + FLAGS) | 0x10000);
@@ -2194,14 +2214,30 @@ export class Gool {
           if (!((1 << ((category >> 8) & 0x1f)) & (((w >>> 15) & 0x1f) >>> 0))) return 0;
           const d = this.distance(this.vec(o + POS), this.vec(me + POS));
           if (d >= bestDistance) return 0;
+          // FUN_8001BAB0: would o take the event?
           if (event !== 0xff) {
             const slot = ram.u16(ram.r32(entry + ITEM3) + 2 * (event >> 8));
-            if (slot === 0xff) return 0;
-            if (!(slot & 0x8000)) {
-              let mask = ram.r32(o + STATE_MASK);
-              const effect = ram.r32(o + EFFECT);
-              if (effect >= 2 && effect <= 4) mask |= 0x1002;
-              if (mask & ram.r32(ram.r32(entry + ITEM4) + 16 * slot)) return 0;
+            const effect = ram.r32(o + EFFECT);
+            const blinking = effect >= 2 && effect <= 4;
+            if (slot !== 0xff) {
+              if (!(slot & 0x8000)) {
+                // a state change: refused by the state mask (more of it while blinking)
+                const mask = ram.r32(o + STATE_MASK) | (blinking ? 0x1002 : 0);
+                if (mask & ram.r32(ram.r32(entry + ITEM4) + 16 * slot)) return 0;
+              } else if (event === 0xf00) {
+                // a handler: for 0xF00 it is asked (FUN_800252C0, argument 0x100) and answers in the asker's v38
+                ram.w32(o + SENDER, me);
+                this.push(o, 0x100);
+                this.pushFrame(o, 1, 0xffff);
+                ram.w32(o + PC, ram.r32(entry + ITEM1) + 4 * (slot & 0x7fff));
+                this.interpret(o, 3, null);
+                if (!ram.r32(me + VARS + 4 * 38)) return 0;
+              }
+            } else {
+              // no entry for it: a hit (0x300) on an object that can be hurt, 0xA00 without state flag 0x800, and
+              // 0x1D00 (an enemy sent flying) still count
+              const hurtable = event === 0x300 && !blinking && !(ram.r32(o + STATE_MASK) & 2);
+              if (!hurtable && !(event === 0xa00 && !(ram.r32(o + STATE_FLAGS) & 0x800)) && event !== 0x1d00) return 0;
             }
           }
           best = o;
@@ -2222,11 +2258,24 @@ export class Gool {
     }
   }
 
-  /** transform_local_point: origin + Ry(r.z) Rx(r.x) Ry(r.y - r.z) (scale * point). */
+  /**
+   * transform_local_point (8002465C): origin + Ry(r.z) Rx(r.x) Ry(r.y - r.z) (scale * point), in the game's fixed point:
+   * 4.12 matrices multiplied on the GTE (MulMatrix 80042C2C: each element >> 12), the columns scaled with 16-bit results
+   * (ScaleMatrix 80042D6C), the point / 16 (towards 0), then 32-bit products and sums >> 12 (ApplyMatrixLV 80019144), * 16.
+   */
   private localPoint(point: number[], origin: number[], r: number[], scale: number[] | null): number[] {
-    const m = rotation(r, (a) => this.sin(a) / 4096, (a) => this.cos(a) / 4096);
-    const p = point.map((v, i) => Math.trunc(v / 16) * (scale ? scale[i] / 4096 : 1));
-    return [0, 1, 2].map((i) => origin[i] + 16 * Math.trunc(m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2]));
+    const ry = (a: number) => { const s = this.sin(a), c = this.cos(a); return [[c, 0, s], [0, 0x1000, 0], [-s, 0, c]]; };
+    const rx = (a: number) => { const s = this.sin(a), c = this.cos(a); return [[0x1000, 0, 0], [0, c, -s], [0, s, c]]; };
+    const clamp = (v: number) => Math.max(-0x8000, Math.min(0x7fff, v));
+    const mul = (a: number[][], b: number[][]) =>
+      a.map((row) => [0, 1, 2].map((j) => clamp(Math.floor((row[0] * b[0][j] + row[1] * b[1][j] + row[2] * b[2][j]) / 4096))));
+    let m = mul(mul(ry(r[2]), rx(r[0])), ry(-((r[2] - r[1]) & 0xfff)));
+    if (scale) m = m.map((row) => row.map((v, j) => ((Math.imul(v, scale[j]) >> 12) << 16) >> 16));
+    const p = point.map((v) => Math.trunc(v / 16) | 0);
+    return [0, 1, 2].map((i) => {
+      const sum = (((Math.imul(m[i][0], p[0]) + Math.imul(m[i][1], p[1])) | 0) + Math.imul(m[i][2], p[2])) | 0;
+      return (Math.imul(sum >> 12, 16) + origin[i]) | 0;
+    });
   }
 
   /**
