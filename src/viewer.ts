@@ -151,7 +151,10 @@ void main() {
   bool semi = uGroup != 3;
   vec3 rgb = vColor;
   if (uTextured && vTexture.x != 0u) {
-    ivec2 uv = ivec2(floor(vUv + 0.5)) & ivec2(255, 127);
+    // truncated like the PS1 GPU: with inclusive corners (0..63) the last row and column of a texture never show,
+    // which multi-piece pictures rely on (their pieces' edge texels are not part of the picture); the small margin
+    // keeps float error at a polygon's first edge from wrapping to the far side of the page
+    ivec2 uv = ivec2(floor(vUv + 0.001)) & ivec2(255, 127);
     uint mode = vTexture.y & 3u;
     int column = int(vTexture.y >> 2) * 64;
     uint px;
