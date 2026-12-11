@@ -69,8 +69,10 @@ void main() {
   if (uEffect == 0x100 && marked) position.y += uWobble[bits(28, 4)];
   gl_Position = uMatrix * vec4(position, 1.0);
   if (uDepthBias != 0.0) {
-    // same place on screen, depth-tested as if nearer (or farther) by the bias
-    float w = max(gl_Position.w - uDepthBias, 1.0);
+    // same place on screen, depth-tested as if nearer (or farther) by the bias. Pushed past the near plane (NEAR =
+    // 30), it stays just inside it: the game's ordering table puts those polygons in its nearest slot, still drawn
+    // (N. Sanity Beach's waves have bias 200, 2133 units, and lie within 3000 units of the camera)
+    float w = max(gl_Position.w - uDepthBias, min(gl_Position.w, 31.0));
     gl_Position.z = (uDepth.x + uDepth.y / w) * gl_Position.w;
   }
 
