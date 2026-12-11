@@ -648,8 +648,9 @@ export class Gool {
       const at = this.crashAlive ? ram.r32(this.player + ZONE) : this.zoneHolding(camera.map((v) => Math.round(v * 256)));
       if (at) this.enterZone(at);
     }
-    // gool_update_all (8001D5EC)
+    // gool_update_all (8001D5EC); g[79] = g_gameTimer for the scripts (Upstream's spinning leaves ride their paths by it)
     this.solids.length = 0;
+    ram.w32(this.globals + 4 * 79, this.gameTimer);
     this.drawMask = this.global(9);
     for (let i = 0; i < 8; i++) this.listForeach(this.lists[i], (o) => this.objectUpdate(o, !this.paused));
     this.crashUpdated = this.crashAlive;
