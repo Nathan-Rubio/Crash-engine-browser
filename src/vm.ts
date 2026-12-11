@@ -126,7 +126,16 @@ interface Checkpoint {
   flag: number;
   /** g[62] when saved (used by the game only after a level reload). */
   boxes: number;
+  /** The level it was saved in (+0x30): restoring it from another level (a bonus round) reloads that level. */
+  level: number;
+  /** The entity flags when saved (+0x38), put back only after such a reload. */
+  flags: Int32Array | null;
+  /** The zone's EID, kept while the checkpoint belongs to another level (its zone is not loaded). */
+  zoneEid?: number;
 }
+
+/** Words of a checkpoint carried to the next level, after the globals and the camera's follow state. */
+const CARRY_FLAGS = 4096;
 
 export class Gool {
   readonly ram: Ram;
@@ -206,6 +215,13 @@ export class Gool {
   readonly pageEdits = new Set<Uint8Array>();
   /** g_checkpoint (80057974): where Crash comes back after dying (checkpoint_save / checkpoint_restore). */
   private checkpoint: Checkpoint | null = null;
+  /**
+   * DAT_800564A0: the checkpoint is in another level (a bonus round's death or end), so this level was loaded to
+   * restore it once Crash exists.
+   */
+  private reloading = false;
+  /** checkpoint_restore asked for the checkpoint's level (g_nextLevelId -2); carried along with the globals. */
+  private reloadRequested = false;
   private fade = 0; // black over the screen this frame, 0-1 (frame_end's fade)
   /** g_paused: Start toggles it; only the pause screen object runs meanwhile. */
   paused = false;
@@ -299,7 +315,10 @@ export class Gool {
     });
     // camera_follow_player's offsets (0x800564A4-B8) are never reset when a level loads: they carry on from the level
     // before, after the 256 globals
-    if (carried && carried.length > 256) this.camera.setFollowState(Array.from(carried.subarray(256)));
+    if (carried && carried.length > 256) this.camera.setFollowState(Array.from(carried.subarray(256, 262)));
+    // g_checkpoint lives on too (the main level's, while a bonus round runs)
+    if (carried && carried.length > 264 && carried[262]) this.checkpoint = this.uncarry(carried.subarray(264));
+    this.reloading = !!(carried && carried[263] && this.checkpoint?.level === level);
     if (this.currentZone) this.camera.start(this.currentZone, startPath);
     if ((this.global(17) | 0) === 0x600) this.demoPick();
     // level_init_objects (80011DD0): the HUD in list 1 — lives (g[7]), fruit (g[6]) and bonus tokens (g[14]); the map
@@ -360,7 +379,14 @@ export class Gool {
   /** Spawns the objects of the zones around the current one (done every frame by tick); returns how many. */
   spawnEntities(): number {
     if (!this.zoneReady) this.enterZone(this.currentZone);
-    return this.spawnPending();
+    const n = this.spawnPending();
+    this.reloaded();
+    return n;
+  }
+
+  /** game_loop after loading a checkpoint's level (g_nextLevelId -2): the objects are in, then checkpoint_restore. */
+  private reloaded(): void {
+    if (this.reloading && this.crashAlive) this.checkpointRestore();
   }
 
   /** Runtime flags in the zone header (+0x2DC): 1 objects spawned, 2 spawn pending, 4 entered without staggering. */
@@ -503,7 +529,8 @@ export class Gool {
       // the title screen sets this when a game starts; in the title level the player is a menu or the map's Crash
       if (this.level !== 0x19) ram.w32(this.globals + 4 * 17, PLAYING);
     }
-    const spawnedCrash = isCrash && !this.checkpoint && this.level !== 0x19;
+    // gool_object_spawn saves it unless a level is loading (g_nextLevelId -2 while a checkpoint's level reloads)
+    const spawnedCrash = isCrash && this.checkpoint?.level !== this.level && !this.reloading && this.level !== 0x19;
     ram.w32(obj + ENTITY, entity);
     ram.w32(obj + PATH_LEN, ram.u16(entity + 10) << 8);
     if (!(ram.u16(entity + 4) & 1)) {
@@ -635,6 +662,7 @@ export class Gool {
     // game_loop: zone_spawn_pending_entities runs before camera_update, so zones the camera enters this frame spawn
     // their objects next frame
     this.spawnPending();
+    this.reloaded();
     if (this.crashAlive && this.camera.path) {
       if (!this.paused) this.camera.update();
       // g[37..39]: camera_update leaves the game camera's position there for the scripts, whatever the view
@@ -847,18 +875,30 @@ export class Gool {
     const entity = this.global(69) | 0;
     if (entity !== -1 && entity !== 0) for (let a = 0; a < 3; a++) crash[a] = this.global(102 + a);
     crash[3] = crash[4] = crash[5] = 0;
-    this.checkpoint = { crash, zone, path: this.camera.pathIndex(), progress: this.camera.progress, flag, boxes: this.global(62) };
+    this.checkpoint = {
+      crash, zone, path: this.camera.pathIndex(), progress: this.camera.progress, flag, boxes: this.global(62),
+      level: this.level, flags: Int32Array.from({ length: CARRY_FLAGS }, (_, i) => this.ram.r32(this.entityFlags + 4 * i)),
+    };
   }
 
   /**
    * checkpoint_restore (80026650; GOOL 0x1C sub 12 / 1, at the end of every death state, before the warp-in): every
    * object hears event 0x13, the zones around are emptied, the camera goes back to the checkpoint's path with flags 1
-   * (every entity may spawn again: broken crates come back), and Crash goes back to the checkpoint's place. Restoring
-   * the entity flags and the box count only happens after a level reload, which the engine never needs.
+   * (every entity may spawn again: broken crates come back), and Crash goes back to the checkpoint's place.
+   * A checkpoint saved in another level (Crash dies in, or finishes, a bonus round) loads that level instead
+   * (g_nextLevelId -2); once its objects are in, the restore runs again (DAT_800564A0 set): the entity flags and the
+   * box count come back as saved, the camera keeps them, and it costs no try.
    */
   private checkpointRestore(cp = this.checkpoint): void {
     const ram = this.ram;
     if (!cp || !this.crashAlive) return;
+    if (cp.level !== this.level) {
+      this.nextLevel = cp.level;
+      this.reloadRequested = true;
+      return;
+    }
+    const reload = this.reloading;
+    this.reloading = false;
     const g = (n: number, v: number) => ram.w32(this.globals + 4 * n, v);
     g(60, 0);
     for (let i = 0; i < 8; i++) {
@@ -876,8 +916,19 @@ export class Gool {
       }
     }
     this.zoneReady = false; // g_currentZone = 0: the checkpoint's zone is entered as a first zone, everything in place
-    // camera_set_path with flags & 1: entity flags 2 (gone) and 4 are cleared
-    for (let i = 0; i < 4096; i++) ram.w32(this.entityFlags + 4 * i, ram.r32(this.entityFlags + 4 * i) & ~6);
+    if (reload && cp.flags) {
+      // the saved flags; the checkpoint crate's entity (g[69]) is open (8) and not gone; nothing is spawned (bit 0)
+      cp.flags.forEach((v, i) => ram.w32(this.entityFlags + 4 * i, v));
+      const entity = this.global(69) | 0;
+      if (entity !== -1) {
+        const at = this.entityFlags + 4 * (entity >> 8);
+        ram.w32(at, (ram.r32(at) & ~2) | 8);
+      }
+      for (let i = 0; i < CARRY_FLAGS; i++) ram.w32(this.entityFlags + 4 * i, ram.r32(this.entityFlags + 4 * i) & ~1);
+    } else {
+      // camera_set_path with flags & 1: entity flags 2 (gone) and 4 are cleared
+      for (let i = 0; i < 4096; i++) ram.w32(this.entityFlags + 4 * i, ram.r32(this.entityFlags + 4 * i) & ~6);
+    }
     this.camera.restart(cp.zone, cp.path, cp.progress);
     if (!this.zoneReady) this.enterZone(cp.zone);
     const o = this.player;
@@ -895,10 +946,14 @@ export class Gool {
     this.gameTimer = 0;
     g(2, 0);
     g(4, 0xffff);
-    g(5, this.global(5) + 0x100); // tries; Ripper Roo skips his intro once it is set
-    g(108, cp.flag ? 0 : this.global(108) + 0x100);
+    if (!reload) {
+      g(5, this.global(5) + 0x100); // tries; Ripper Roo skips his intro once it is set
+      g(108, cp.flag ? 0 : this.global(108) + 0x100);
+    }
     this.restores++;
     this.levelReset(false);
+    // the boxes broken up to the checkpoint (one less when a checkpoint crate set it: it counts again when it opens)
+    if (reload) g(62, cp.boxes - ((this.global(69) | 0) !== -1 ? 0x100 : 0));
   }
 
   /**
@@ -960,7 +1015,7 @@ export class Gool {
     const zone = this.ram.entry(cp(9) >>> 0);
     if (!zone) return;
     const crash = Array.from({ length: 9 }, (_, i) => cp(i));
-    this.checkpointRestore({ crash, zone, path: cp(10), progress: cp(11), flag: cp(13), boxes: cp(0x13e) });
+    this.checkpointRestore({ crash, zone, path: cp(10), progress: cp(11), flag: cp(13), boxes: cp(0x13e), level: this.level, flags: null });
   }
 
   /**
@@ -1131,7 +1186,30 @@ export class Gool {
 
   /** All 256 globals, then the camera's follow offsets, to carry into the next level. */
   globalWords(): Int32Array {
-    return Int32Array.from([...Array.from({ length: 256 }, (_, n) => this.global(n)), ...this.camera.followState()]);
+    const cp = this.checkpoint;
+    return Int32Array.from([
+      ...Array.from({ length: 256 }, (_, n) => this.global(n)),
+      ...this.camera.followState(),
+      cp ? 1 : 0,
+      this.reloadRequested ? 1 : 0,
+      ...(cp ? this.carry(cp) : []),
+    ]);
+  }
+
+  /** g_checkpoint as words for the next level: level, zone EID, path, progress, flag, boxes, Crash's 9, entity flags. */
+  private carry(cp: Checkpoint): number[] {
+    const zone = cp.zone ? this.ram.r32(cp.zone + 4) | 0 : cp.zoneEid ?? 0;
+    return [cp.level, zone, cp.path, cp.progress, cp.flag, cp.boxes, ...cp.crash, ...(cp.flags ?? new Int32Array(CARRY_FLAGS))];
+  }
+
+  private uncarry(w: Int32Array): Checkpoint {
+    const level = w[0];
+    const zoneEid = w[1] >>> 0;
+    return {
+      level, zoneEid, path: w[2], progress: w[3], flag: w[4], boxes: w[5], crash: Array.from(w.subarray(6, 15)),
+      zone: level === this.level ? this.ram.entry(zoneEid) : 0,
+      flags: Int32Array.from(w.subarray(15, 15 + CARRY_FLAGS)),
+    };
   }
 
   /** g[n], the game's globals. */
