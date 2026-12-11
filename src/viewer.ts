@@ -1,7 +1,7 @@
 // WebGL2 view of a level: Crash seen through the game's own camera or an orbit camera, or a free-fly camera to explore.
 import type { Atmosphere, Light } from "./atmosphere.ts";
 import { STRIDE, type Mesh } from "./mesh.ts";
-import { modelMatrix } from "./objects.ts";
+import { modelMatrix, screenModelMatrix } from "./objects.ts";
 import type { Picture } from "./screens.ts";
 import { PAD, rotation, type Gool, type ObjectView } from "./vm.ts";
 import type { CameraPoint, Zone } from "./zones.ts";
@@ -627,6 +627,19 @@ export class Viewer {
     return m;
   }
 
+  /**
+   * The screen matrix for screen-space models (FUN_8003A144 with the screen flag): pixels as screenMatrix, all at the
+   * ordering-table depth `at`, like the HUD. The game's matrix has no depth row, so every polygon lands at that depth;
+   * a sliver of the model's own depth keeps its nearer side in front here.
+   */
+  private flatScreenMatrix(at: number): Float32Array {
+    const depth = Math.max(NEAR + 1, at);
+    const m = this.screenMatrix();
+    m[10] = -1e-6;
+    m[14] = (FAR + NEAR) / (FAR - NEAR) + (-2 * FAR * NEAR) / (FAR - NEAR) / depth;
+    return m;
+  }
+
   private draw(mesh: GpuMesh, view: Float32Array, model: Float32Array<ArrayBuffer> = IDENTITY, bias = 0): void {
     const gl = this.gl;
     gl.bindVertexArray(mesh.vao);
@@ -743,8 +756,14 @@ export class Viewer {
     const objects = this.level.objects;
     const all = objects.vm.views();
     const views = all.filter((v) => !v.screen);
-    for (const view of views) {
+    // CVTX models with mode 0x200 take the screen matrix (model_draw_cvtx → FUN_8003A144): the result screen's gems
+    // and keys. SVTX models ignore the flag in the game (FUN_80018964 always uses the camera matrix); the engine still
+    // leaves screen-space SVTX models out, as it always has
+    const projection = objects.vm.projection || this.level.projection;
+    for (const view of all) {
       if (view.kind !== 1) continue;
+      const onScreen = view.screen && view.cvtx;
+      if (view.screen && !onScreen) continue;
       const key = `${view.eid}:${view.frame}`;
       let mesh = this.models.get(key);
       if (mesh === undefined) {
@@ -752,10 +771,11 @@ export class Viewer {
         mesh = built ? this.upload(built) : null;
         this.models.set(key, mesh);
       }
-      const light = mesh && this.objectLight(view, zone, seen);
+      const light = mesh && this.objectLight(view, onScreen ? null : zone, seen);
       if (!mesh || !light) continue;
       this.setLight(light, view);
-      this.draw(mesh, objectMatrix, modelMatrix(view), view.orderBias * ORDER_SLOT);
+      if (onScreen) this.draw(mesh, this.flatScreenMatrix(projection - view.orderBias * ORDER_SLOT), screenModelMatrix(view));
+      else this.draw(mesh, objectMatrix, modelMatrix(view), view.orderBias * ORDER_SLOT);
     }
     gl.uniform1i(u.uLit, 0);
     const key = `${this.timer},${seen.yaw},${seen.pitch},${seen.roll}`;

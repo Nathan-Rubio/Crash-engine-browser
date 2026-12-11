@@ -93,6 +93,8 @@ export interface ObjectView {
   scale: number[]; // 1 = normal; negative x = mirrored
   /** Drawn in screen space (mode 0x200, the HUD): position x/y are pixels from the centre of the 512 x 240 screen. */
   screen: boolean;
+  /** A CVTX model (entry type 0x14): only these take the screen matrix with mode 0x200 (model_draw_cvtx 80018A40). */
+  cvtx: boolean;
   /** Centred text (mode 0x400). */
   centred: boolean;
   /**
@@ -565,6 +567,7 @@ export class Gool {
             rotation: v(ROT),
             scale: v(SCALE).map((x) => x / 4096),
             screen: (mode & 0x200) !== 0,
+            cvtx: kind === 1 && ram.r32(ram.entry(ram.eidAt(record + 4)) + 8) === 0x14,
             centred: (mode & 0x400) !== 0,
             orderBias: ram.r32(o + 0x138) | 0,
             light: this.objectLight(o, mode),

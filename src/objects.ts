@@ -48,6 +48,18 @@ export function modelMatrix(view: ObjectView): Float32Array<ArrayBuffer> {
 }
 
 /**
+ * A screen-space model's matrix (FUN_8003A144 with the screen flag): the object's rotation and scale (no size shift on
+ * the model path), y times 5/8 like the HUD, placed at (pos.x, pos.y) pixels from the screen centre, y up. The game
+ * has no depth row; z is kept only for flatScreenMatrix's sliver of depth.
+ */
+export function screenModelMatrix(view: ObjectView): Float32Array<ArrayBuffer> {
+  const out = modelMatrix(view);
+  for (let col = 0; col < 3; col++) out[col * 4 + 1] *= SCREEN_Y;
+  out.set([view.position[0], view.position[1], 0, 1], 12);
+  return out;
+}
+
+/**
  * Sprite quads for the sprite objects in `views` (record kinds 2 and 5): in the record's own units, or with `scaled`
  * (world sprites) times the object's scale as the game's sprite matrix has it.
  */
