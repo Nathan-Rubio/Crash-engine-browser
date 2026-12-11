@@ -187,6 +187,12 @@ export class Gool {
   private padPrevHeld = 0;
   private padPressed = 0;
   private padPrevPressed = 0;
+  /**
+   * Buttons already held when the level opened, ignored until released. A PlayStation takes seconds to load a level,
+   * so the X that picked it on the map is up again by then; here the level opens a frame later, and the held X would
+   * skip the camera's opening path (and with it N. Sanity Beach's wake-up, WillC s34.trans).
+   */
+  private staleButtons = -1;
   private cameraYaw = 0;
   private eye = [0, 0, 0]; // the viewer's camera, world units
   private view: ScreenView | null = null;
@@ -587,6 +593,9 @@ export class Gool {
     // later in the loop (zone_spawn_pending_entities), so he has one ordinary frame first: his init spawns Aku Aku
     // and enters warp_in, and then checkpoint_restore's event 0x1300 reaches them both
     if (this.demoPending && this.crashAlive && this.crashUpdated && this.nextLevel === -1) this.demoStart();
+    if (this.staleButtons === -1) this.staleButtons = buttons;
+    this.staleButtons &= buttons;
+    buttons &= ~this.staleButtons;
     // pad_update: up cancels down, left cancels right; "pressed" leaves out L3/R3 (0x600)
     let held = buttons;
     if (held & PAD.UP) held &= ~PAD.DOWN;
