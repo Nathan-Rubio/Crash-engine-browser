@@ -1562,12 +1562,26 @@ export class Gool {
     return [0, 1, 2, 3, 4, 5].map((i) => r.r32(obj + POS + 4 * (i % 3)) + r.r32(obj + BOX + 4 * i));
   }
 
-  /** FUN_80024cc8: delivers a broadcast to one object if it passes the filter. */
-  private broadcastTo(target: number, sender: number, event: number, argc: number, argv: number, filter: number): void {
+  /**
+   * gool_broadcast_to (80024CC8): delivers a broadcast to one object if it passes the filter. `count` is the broadcast's
+   * delivery count. Filter 5 (Aku Aku's invincibility ramming the objects around him) tests the target's box against
+   * the sender's position ± its +0xB0/+0xB4/+0xB8 words, and past the third delivery only every fifth one goes out.
+   */
+  private broadcastTo(target: number, sender: number, event: number, argc: number, argv: number, filter: number, count = { n: 0 }): void {
     const ram = this.ram;
     const category = () => ram.r32(ram.r32(ram.r32(target + ENTRY) + ITEM0) + 4);
     if (filter >= 3 && category() !== 0x300 && category() !== 0x400) return;
-    if (filter !== 0) {
+    if (filter === 5) {
+      const t = this.box(target);
+      const p = [0, 1, 2].map((a) => ram.r32(sender + POS + 4 * a));
+      const r = [0, 1, 2].map((a) => ram.r32(sender + TURN + 4 * a));
+      const s = [...p.map((v, a) => v - r[a]), ...p.map((v, a) => v + r[a])];
+      if (!(t[1] <= s[4] && s[1] < t[4] && s[0] < t[3] && s[2] < t[5] && t[0] <= s[3] && t[2] <= s[5])) return;
+      if (count.n > 2 && count.n % 5 !== 0) {
+        count.n++;
+        return;
+      }
+    } else if (filter !== 0) {
       const s = this.box(sender);
       let hit: boolean;
       if (filter === 2 || filter === 3) {
@@ -1579,6 +1593,7 @@ export class Gool {
       }
       if (!hit) return;
     }
+    count.n++;
     this.sendEvent(sender, target, event, argc, argv);
   }
 
@@ -1970,7 +1985,8 @@ export class Gool {
             if (op === 0x87) this.sendEvent(obj, target, event, argc, argv);
             else {
               const filter = (w >>> 21) & 7;
-              const deliver = (t: number) => this.broadcastTo(t, obj, event, argc, argv, filter);
+              const count = { n: 0 };
+              const deliver = (t: number) => this.broadcastTo(t, obj, event, argc, argv, filter, count);
               if (op === 0x8f) {
                 for (let i = 0; i < 8; i++) {
                   for (let o = this.first(this.lists[i]); o; ) {
