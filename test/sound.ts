@@ -7,9 +7,10 @@ import { join } from "node:path";
 import { AudioHost, type AudioMessage } from "../src/audio/host.ts";
 import { Sound } from "../src/audio/sound.ts";
 import { SPU_RATE } from "../src/audio/spu.ts";
+import { Atmosphere } from "../src/atmosphere.ts";
 import { readExe } from "../src/exe.ts";
 import { goolMap, startPath, startZone } from "../src/nsd.ts";
-import { entryName, loadNsf } from "../src/nsf.ts";
+import { entryEid, entryName, loadNsf } from "../src/nsf.ts";
 import { computedTrig, Gool, PAD } from "../src/vm.ts";
 
 const args = process.argv.slice(2);
@@ -25,7 +26,8 @@ const walk = (d: string) => {
 };
 walk(dir);
 const exe = files.get("SCUS_949.00");
-const trig = exe ? readExe(readFileSync(exe)) : computedTrig();
+const tables = exe ? readExe(readFileSync(exe)) : null;
+const trig = tables ?? computedTrig();
 const ids = [...files.keys()]
   .flatMap((n) => /^S0*([0-9A-F]+)\.NSF$/.exec(n)?.[1] ?? [])
   .filter((id) => !wanted.length || wanted.includes(id.padStart(2, "0")));
@@ -57,6 +59,8 @@ for (const id of ids.sort()) {
   });
   sound.start(nsf, parseInt(id, 16), vm);
   vm.sound = sound;
+  const atmosphere = new Atmosphere(parseInt(id, 16), tables); // the storm levels' thunder
+  atmosphere.onThunder = (t) => sound.thunder(entryEid(t.name), t.pitch, t.delay, t.volume);
   vm.spawnEntities();
   const wav = tag === wavLevel ? new Float32Array(FRAMES * PER_FRAME * 2) : null;
   const left = new Float32Array(PER_FRAME), right = new Float32Array(PER_FRAME);
@@ -66,6 +70,7 @@ for (const id of ids.sort()) {
     const buttons = !c ? 0 : (f % 90 < 40 ? PAD.UP : 0) | (f % 45 === 10 ? PAD.CROSS : 0) | (f % 120 === 70 ? PAD.SQUARE : 0);
     const eye = c ? [c.position[0], c.position[1] + 400, c.position[2] + 1000] : [0, 0, 0];
     vm.tick(eye, 0, buttons);
+    if (!vm.paused) atmosphere.tick(vm.darkSource());
     const status = host.render(left, right, PER_FRAME);
     if (status) sound.status(status);
     for (let i = 0; i < PER_FRAME; i++) {

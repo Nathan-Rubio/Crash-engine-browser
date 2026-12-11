@@ -92,4 +92,5 @@ decompile cleanly.
 
 ## Next
 
-The thunder sound in the storm levels.
+Nothing from the plan is left. One known small difference: in the title demos the game camera's position can be a few
+units off the real game's on a few frames (Crash and the objects match on every frame).

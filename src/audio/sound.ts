@@ -188,6 +188,18 @@ export class Sound {
     return s.handle;
   }
 
+  /**
+   * world_atmosphere_update's thunder: sound_control(0, 1) sets the next sound's pitch, sound_control(0, 7) its delay
+   * in frames, then sound_play(0, eid, volume) with no object (centred, full within reach).
+   */
+  thunder(eid: number, pitch: number, delay: number, volume: number): number {
+    if (!this.world) return 0;
+    this.template.pitch = pitch & 0xffff;
+    this.template.delay = delay;
+    this.template.flags |= 0x10;
+    return this.play(0, eid, volume);
+  }
+
   private keyOn(v: number, s: Slot): void {
     s.tag = ++this.tags;
     s.ended = false;

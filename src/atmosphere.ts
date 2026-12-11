@@ -37,6 +37,13 @@ function slide(s: Slide): void {
   }
 }
 
+export interface Thunder {
+  name: string;
+  pitch: number;
+  delay: number;
+  volume: number;
+}
+
 export class Atmosphere {
   /** Applied to ordinary vertices. */
   readonly plain: Light = { color: [0, 0, 0], amount: 0x800 };
@@ -59,6 +66,11 @@ export class Atmosphere {
   private darkRestores = 0;
   private readonly level: number;
   private readonly tables: ExeTables | null;
+  /** The root-counter clock (g_vsyncTicks, 0x22 a frame) and when the last two thunder claps started (80056634/38). */
+  private clock = 0;
+  private claps = [-0x10000, -0x10000];
+  /** Plays a thunder clap (storm levels): the sample's name, pitch (0x1000 = as recorded), delay in frames, volume. */
+  onThunder: ((t: Thunder) => void) | null = null;
 
   constructor(level: number, tables: ExeTables | null) {
     this.level = level;
@@ -80,6 +92,7 @@ export class Atmosphere {
 
   /** One game frame; the game skips it while paused. `source`: the dark levels' light (see DarkSource). */
   tick(source: DarkSource | null = null): void {
+    this.clock += 0x22;
     const flicker = this.tables?.flicker;
     switch (this.level) {
       case 0x28: case 0x2a:
@@ -158,5 +171,21 @@ export class Atmosphere {
     const pick = this.level === 0x1b ? random(6) : [5, 4, random(4)][random(3)];
     this.flash = this.tables?.lightning[pick] ?? null;
     this.step = 0;
+    this.thunder();
+  }
+
+  /**
+   * A new flash claps thunder, at most twice in 0x1800 ticks (about 6 s): one of lt1rA, lt2rA, lt3rA at a random low
+   * pitch (the samples are stored fast), after 1-15 frames, at 20-39 % volume, mostly with up to 49 % more.
+   */
+  private thunder(): void {
+    if (this.clock - this.claps[1] <= 0x1800) return;
+    this.claps = [this.clock, this.claps[0]];
+    const name = `lt${1 + random(3)}rA`;
+    const pitch = (random(0x4cc) + 0xd99) >> 3;
+    const delay = random(15) + 1;
+    let volume = random(20) + 20;
+    if (random(100) > 20) volume += random(50);
+    this.onThunder?.({ name, pitch, delay, volume: Math.trunc((volume * 0x3fff) / 100) });
   }
 }

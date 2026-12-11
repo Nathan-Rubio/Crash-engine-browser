@@ -7,7 +7,7 @@ import { buildMesh, STRIDE } from "./mesh.ts";
 import { CARD_SIZE, CardDriver, CardImage } from "./memcard.ts";
 import { entryCount, goolMap, loadingBanner, projection, startPath, startZone } from "./nsd.ts";
 import { modelFrame, objectSprites, screenSprites, spriteWorlds } from "./objects.ts";
-import { entryName, loadNsf, NULL_EID, TYPES, type Nsf } from "./nsf.ts";
+import { entryEid, entryName, loadNsf, NULL_EID, TYPES, type Nsf } from "./nsf.ts";
 import { decodePicture } from "./screens.ts";
 import { pagePreview } from "./texture.ts";
 import { type CameraMode, Viewer } from "./viewer.ts";
@@ -119,6 +119,8 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array, carried: Int32Array | 
   vm.card = memoryCard;
   audio.sound.start(nsf, id, vm);
   vm.sound = audio.sound;
+  const atmosphere = new Atmosphere(id, exeTables);
+  atmosphere.onThunder = (t) => audio.sound.thunder(entryEid(t.name), t.pitch, t.delay, t.volume);
   const spawned = vm.spawnEntities();
   if (!viewer) {
     viewer = new Viewer($<HTMLCanvasElement>("view"));
@@ -145,7 +147,7 @@ function showWorld(id: number, nsf: Nsf, nsd: Uint8Array, carried: Int32Array | 
     picture: (eid) => decodePicture(nsf, eid),
     pages: [...nsf.textures.values()],
     uvTemplates: exeTables?.uvTemplates ?? null,
-    atmosphere: new Atmosphere(id, exeTables),
+    atmosphere,
   });
   start = firstZone?.paths.find((p) => p.length)?.[0] ?? null;
   if (start) viewer.moveTo(start);
