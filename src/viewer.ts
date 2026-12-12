@@ -1,6 +1,7 @@
 // WebGL2 view of a level: Crash seen through the game's own camera or an orbit camera, or a free-fly camera to explore.
 import type { Atmosphere, Light } from "./atmosphere.ts";
 import { STRIDE, type Mesh } from "./mesh.ts";
+import { entryEid } from "./nsf.ts";
 import { modelMatrix, screenModelMatrix } from "./objects.ts";
 import type { Picture } from "./screens.ts";
 import { PAD, rotation, type Gool, type ObjectView } from "./vm.ts";
@@ -143,6 +144,7 @@ uniform usampler2DArray uPages;
 uniform bool uTextured;
 uniform int uGroup;    // semi-transparency group being drawn, 3 = opaque
 uniform bool uBlended; // false = solid texels, true = the semi-transparent ones
+uniform bool uCull;    // drop one-sided polygons that face away (model_render's NCLIP); only for CULLED models
 uniform bool uMirror;  // the object's scale.x is negative: model_render keeps the other winding
 in vec3 vColor;
 in vec2 vUv;
@@ -155,7 +157,7 @@ uint halfAt(int x, int y) { return byteAt(2 * x, y) | (byteAt(2 * x + 1, y) << 8
 
 void main() {
   // model_render's NCLIP test: a one-sided polygon facing away is not drawn (the sign flips with a mirrored object)
-  if (vOneSided != 0 && gl_FrontFacing == uMirror) discard;
+  if (uCull && vOneSided != 0 && gl_FrontFacing == uMirror) discard;
   bool semi = uGroup != 3;
   vec3 rgb = vColor;
   if (uTextured && vTexture.x != 0u) {
@@ -181,6 +183,13 @@ void main() {
   if (semi != uBlended) discard;
   color = vec4(min(rgb, 1.0), 1.0);
 }`;
+
+/**
+ * Models drawn with the game's back-face test (model_render's NCLIP). Only the Temple Ruins snake (PlanC, JuPsV) for
+ * now: without it the far side of its hood z-fights the patterned front. Every other model is drawn from both sides,
+ * as before (the test inverted the title screen's screen-space models).
+ */
+const CULLED = new Set([entryEid("JuPsV")]);
 
 /** A place to look from: position (world units) and angles (radians), as the viewer keeps its own. */
 interface Eye {
@@ -309,7 +318,7 @@ export class Viewer {
     for (const name of [
       "uMatrix", "uModel", "uTextured", "uGroup", "uBlended", "uPages", "uMaterials", "uTemplates", "uTimer", "uEffect", "uPlain",
       "uMarked", "uFog", "uFogColor", "uLight", "uDark", "uWobble", "uDepthBias", "uDepth", "uLit", "uNormal", "uLightDirs",
-      "uLightColors", "uAmbient", "uMirror",
+      "uLightColors", "uAmbient", "uMirror", "uCull",
     ]) {
       this.uniforms[name] = gl.getUniformLocation(program, name);
     }
@@ -869,6 +878,7 @@ export class Viewer {
     }
     gl.uniform1i(u.uLit, 1);
     gl.uniform1i(u.uMirror, view.scale[0] < 0 ? 1 : 0);
+    gl.uniform1i(u.uCull, CULLED.has(view.eid) ? 1 : 0);
     gl.uniformMatrix3fv(u.uNormal, false, normal);
     gl.uniformMatrix3fv(u.uLightDirs, false, dirs);
     gl.uniformMatrix3fv(u.uLightColors, false, colors);
