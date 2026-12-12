@@ -465,6 +465,16 @@ export class Gool {
     }
   }
 
+  /**
+   * FUN_8001D264 (GOOL 0x1C sub 12 / 7): zone_despawn_object over every list for each neighbour of the current zone.
+   * The zone flags stay as they are, so nothing spawns again. CardC runs it when a card screen opens, which removes
+   * the level's objects (a bonus round's SAVE POINT banner among them).
+   */
+  private despawnNeighbours(): void {
+    if (!this.currentZone) return;
+    for (const n of this.world.neighbours(this.currentZone)) this.despawnZone(n);
+  }
+
   /** The zone holding p (Crash's or the camera's), starting from the current zone's neighbours. */
   private zoneHolding(p: number[]): number {
     const near = this.world.zoneAt(this.currentZone, p);
@@ -2303,6 +2313,7 @@ export class Gool {
         else if (imm === 0) this.checkpointSave(obj, 0);
         else if (imm === 1) this.checkpointRestore();
         else if (imm === 2 && pb) this.link(obj, this.lists[(ram.r32(pb) >>> 8) & 7]);
+        else if (imm === 7) this.despawnNeighbours(); // the card screens clear the level's objects
         else if (imm === 8) {
           const p = this.vec(link + POS), q = this.vec(pb);
           const dx = (p[0] - q[0]) >> 8, dz = (p[2] - q[2]) >> 8;
