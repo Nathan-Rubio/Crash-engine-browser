@@ -834,7 +834,7 @@ export class Viewer {
     const s16 = (v: number) => (v << 16) >> 16;
     const { forward } = this.axes(seen);
     const depth = forward.reduce((n, f, a) => n + f * (view.position[a] - seen.position[a]), 0);
-    const past = Math.trunc(depth - fogStart(zone, this.level!.id, this.level!.objects.vm.global(3)));
+    const past = Math.trunc(depth - objectFogStart(zone, this.level!.id, this.level!.objects.vm.global(3)));
     if (mode === 3) {
       // darker with depth; the block is read unsigned, so negative entries grow instead
       const d = past < 1 ? 0 : past >> 2;
@@ -961,4 +961,13 @@ function worldEffect({ flags }: Zone): number {
 function fogStart(zone: Zone, level: number, g3: number): number {
   if (level === 0x14 || level === 0x16) return Math.floor(zone.far - 1600 - (g3 * 0xc80) / 256);
   return zone.far - 800 - (zone.fogShift === 1 ? 1200 : 0);
+}
+
+/**
+ * Depth where the objects' distance effect begins (DAT_800618B8, set next to the world fog by world_draw_fog and
+ * world_draw_lit_fog): 2000 past the world fog start in levels 0x14 and 0x16, 800 past it elsewhere. Brightening
+ * objects (zone mode 2) are not drawn once 4096 past it, so the bridges' planks show well inside the mist.
+ */
+function objectFogStart(zone: Zone, level: number, g3: number): number {
+  return fogStart(zone, level, g3) + (level === 0x14 || level === 0x16 ? 2000 : 800);
 }
