@@ -36,7 +36,7 @@ layout(location = 0) in vec3 aPosition;
 layout(location = 1) in vec3 aColor;
 layout(location = 2) in uint aMaterial;
 layout(location = 3) in uint aBits; // packed in mesh.ts
-layout(location = 4) in ivec4 aNormal; // object models: normal (length about 127), w = 1 if lit
+layout(location = 4) in ivec4 aNormal; // object models: normal (length about 127), w: 1 lit, 2 one-sided
 uniform mat4 uMatrix;
 uniform mat4 uModel;           // object placement; identity for the world
 uniform usampler2D uMaterials; // material words, 1024 per row
@@ -60,6 +60,7 @@ uniform vec3 uAmbient;
 out vec3 vColor;
 out vec2 vUv;
 flat out uvec4 vTexture;
+flat out int vOneSided;
 
 uint bits(int from, int count) { return (aBits >> from) & ((1u << count) - 1u); }
 
@@ -77,7 +78,7 @@ void main() {
   }
 
   vec3 color = aColor;
-  if (uLit && aNormal.w != 0) {
+  if (uLit && (aNormal.w & 1) != 0) {
     // model_render's NCCT: light intensities, then ambient + colour matrix, then times the material colour
     vec3 n = uNormal * vec3(aNormal.xyz) * 256.0;
     vec3 intensity = clamp(uLightDirs * n / 4096.0, 0.0, 32767.0);
@@ -99,6 +100,7 @@ void main() {
     color = clamp(mix(color, uFogColor, amount), 0.0, 1.0);
   }
   vColor = color;
+  vOneSided = uLit ? (aNormal.w >> 1) & 1 : 0;
 
   // texture info word of the current animation frame, then everything the fragment shader needs from it
   uint frame = (uint(uTimer >> int(bits(22, 3))) + bits(12, 5)) & bits(17, 5);
@@ -141,15 +143,19 @@ uniform usampler2DArray uPages;
 uniform bool uTextured;
 uniform int uGroup;    // semi-transparency group being drawn, 3 = opaque
 uniform bool uBlended; // false = solid texels, true = the semi-transparent ones
+uniform bool uMirror;  // the object's scale.x is negative: model_render keeps the other winding
 in vec3 vColor;
 in vec2 vUv;
 flat in uvec4 vTexture;
+flat in int vOneSided;
 out vec4 color;
 
 uint byteAt(int x, int y) { return texelFetch(uPages, ivec3(x & 511, y & 127, int(vTexture.x) - 1), 0).r; }
 uint halfAt(int x, int y) { return byteAt(2 * x, y) | (byteAt(2 * x + 1, y) << 8); }
 
 void main() {
+  // model_render's NCLIP test: a one-sided polygon facing away is not drawn (the sign flips with a mirrored object)
+  if (vOneSided != 0 && gl_FrontFacing == uMirror) discard;
   bool semi = uGroup != 3;
   vec3 rgb = vColor;
   if (uTextured && vTexture.x != 0u) {
@@ -303,7 +309,7 @@ export class Viewer {
     for (const name of [
       "uMatrix", "uModel", "uTextured", "uGroup", "uBlended", "uPages", "uMaterials", "uTemplates", "uTimer", "uEffect", "uPlain",
       "uMarked", "uFog", "uFogColor", "uLight", "uDark", "uWobble", "uDepthBias", "uDepth", "uLit", "uNormal", "uLightDirs",
-      "uLightColors", "uAmbient",
+      "uLightColors", "uAmbient", "uMirror",
     ]) {
       this.uniforms[name] = gl.getUniformLocation(program, name);
     }
@@ -862,6 +868,7 @@ export class Viewer {
       }
     }
     gl.uniform1i(u.uLit, 1);
+    gl.uniform1i(u.uMirror, view.scale[0] < 0 ? 1 : 0);
     gl.uniformMatrix3fv(u.uNormal, false, normal);
     gl.uniformMatrix3fv(u.uLightDirs, false, dirs);
     gl.uniformMatrix3fv(u.uLightColors, false, colors);
